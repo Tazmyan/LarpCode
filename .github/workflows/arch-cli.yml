@@ -63,6 +63,13 @@ jobs:
           test "$reported" = "larpcode v$version"
           larpcode --help > /dev/null
           pacman -Qi larpcode-cli
+          # Tor and curl-impersonate ship inside the package; doctor must
+          # find them under /usr/lib/larpcode-cli/deps without system copies.
+          doctor="$(larpcode doctor --json || true)"
+          echo "$doctor" | grep -q '/usr/lib/larpcode-cli/deps/tor/tor'
+          echo "$doctor" | grep -q '/usr/lib/larpcode-cli/deps/impersonate/curl-impersonate'
+          LD_LIBRARY_PATH=/usr/lib/larpcode-cli/deps/tor /usr/lib/larpcode-cli/deps/tor/tor --version
+          /usr/lib/larpcode-cli/deps/impersonate/curl-impersonate --version | head -1
 
   linux-standalone:
     name: Standalone Linux CLI (${{ matrix.arch }})

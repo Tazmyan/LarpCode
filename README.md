@@ -91,8 +91,11 @@ makepkg -si
 > [!TIP]
 > 🏹 **Arch users:** the PKGBUILD installs `/usr/bin/larpcode` as a native
 > pacman package, so updates come from pacman/`makepkg`, not
-> `larpcode upgrade`. Optional helpers are picked up from system packages
-> when installed, for example `pacman -S tor`.
+> `larpcode upgrade`. Tor and curl-impersonate are bundled inside the
+> package (like the Windows desktop build), so no extra install is needed;
+> only Cloudflare WARP stays external, as it is a system daemon. The
+> standalone `install-cli.sh` binary does not bundle them and picks up
+> system copies instead.
 
 Install a specific CLI version on Linux:
 

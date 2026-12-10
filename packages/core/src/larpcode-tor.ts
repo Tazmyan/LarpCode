@@ -166,6 +166,16 @@ export async function ensureTor(): Promise<EnsureTorResult> {
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
+    // The Linux Tor Expert Bundle ships libevent/OpenSSL next to the tor
+    // binary without an $ORIGIN rpath, so the loader needs the hint. For a
+    // system tor this directory simply has no matching libraries.
+    env:
+      process.platform === "linux"
+        ? {
+            ...process.env,
+            LD_LIBRARY_PATH: [pathDirname(bin), process.env.LD_LIBRARY_PATH].filter(Boolean).join(pathDelimiter),
+          }
+        : process.env,
   })
   // Pipe stdout/stderr to log files so bootstrap progress is observable
   // and failures are diagnosable without tearing tor down.
