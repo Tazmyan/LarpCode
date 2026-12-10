@@ -110,6 +110,7 @@ export function redactProxy(value: string): string {
 }
 
 export function inspect(): Report {
+  const linux = process.platform === "linux"
   const warp = findWarp()
   const tor = findTor()
   const impersonate = findImpersonate()
@@ -123,7 +124,9 @@ export function inspect(): Report {
       detail: warp ?? "You don't have Cloudflare WARP installed (warp-cli not found).",
       hint: warp
         ? "Auto-rotate can reset your egress IP through WARP."
-        : "Install it from https://1.1.1.1/ to rotate your egress IP automatically.",
+        : linux
+          ? "Optional. Install Cloudflare WARP to rotate your egress IP automatically (AUR `cloudflare-warp-bin` on Arch x86_64; there is no official Arch or aarch64 package and the daemon needs systemd, so on Arch Linux ARM / proot just skip it)."
+          : "Install it from https://1.1.1.1/ to rotate your egress IP automatically.",
     },
     {
       id: "tor",
@@ -133,7 +136,9 @@ export function inspect(): Report {
       detail: tor ?? "Tor was not found (bundled or on PATH).",
       hint: tor
         ? "Deep resets can rotate a Tor circuit when Tor routing is enabled."
-        : "Optional. Deep resets cannot rotate a Tor circuit; WARP rotation still works. Install tor (for example `pacman -S tor` on Arch), set LARPCODE_TOR_BIN, or use the desktop build.",
+        : linux
+          ? "Optional. Deep resets cannot rotate a Tor circuit. Install it with `sudo pacman -S tor` on Arch / Arch Linux ARM, or set LARPCODE_TOR_BIN."
+          : "Optional. Deep resets cannot rotate a Tor circuit; WARP rotation still works. Install tor, set LARPCODE_TOR_BIN, or use the desktop build.",
     },
     {
       id: "impersonate",
@@ -143,7 +148,9 @@ export function inspect(): Report {
       detail: impersonate ?? "curl-impersonate was not found (bundled or on PATH).",
       hint: impersonate
         ? "opencode.ai requests carry a browser TLS fingerprint."
-        : "Optional. opencode.ai requests fall back to the native TLS fingerprint; install curl-impersonate or use the desktop build, which bundles it.",
+        : linux
+          ? "Optional. opencode.ai requests fall back to the native TLS fingerprint. On Arch the AUR package is x86_64-only; on aarch64 download the `aarch64-linux-gnu` tarball from github.com/lexiforest/curl-impersonate releases and put `curl-impersonate` in ~/.local/bin (or set LARPCODE_CURL_IMPERSONATE)."
+          : "Optional. opencode.ai requests fall back to the native TLS fingerprint; install curl-impersonate or use the desktop build, which bundles it.",
     },
   ]
   return {

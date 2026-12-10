@@ -31,8 +31,8 @@ depends=('glibc')
 makedepends=('bun')
 optdepends=(
   'tor: rotate a Tor circuit on deep resets'
-  'curl-impersonate: browser TLS fingerprint for opencode.ai requests'
-  'cloudflare-warp-bin: rotate egress IP through Cloudflare WARP'
+  'curl-impersonate: browser TLS fingerprint for opencode.ai requests (AUR, x86_64 only; aarch64 uses the upstream release tarball)'
+  'cloudflare-warp-bin: rotate egress IP through Cloudflare WARP (AUR, x86_64 only)'
 )
 provides=('larpcode')
 conflicts=('larpcode' 'larpcode-bin' 'larpcode-cli-bin')
