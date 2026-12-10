@@ -33,11 +33,11 @@ start coding.
 
 LarpCode comes in two shapes. Choose one:
 
-| Platform      | Desktop app | CLI | How to install                                          |
-| ------------- | :---------: | :-: | ------------------------------------------------------- |
-| 🪟 Windows    |     ✅      | ✅  | `LarpCode-Setup.exe`, or the PowerShell CLI installer   |
-| 🐧 Linux x64  |      —      | ✅  | One-line `install-cli.sh`                               |
-| 🏹 Arch Linux |      —      | ✅  | `install-cli.sh`, or a native pacman package (PKGBUILD) |
+| Platform             | Desktop app | CLI | How to install                                          |
+| -------------------- | :---------: | :-: | ------------------------------------------------------- |
+| 🪟 Windows           |     ✅      | ✅  | `LarpCode-Setup.exe`, or the PowerShell CLI installer   |
+| 🐧 Linux x64 / ARM64 |      —      | ✅  | One-line `install-cli.sh` (picks your architecture)     |
+| 🏹 Arch Linux / ARM  |      —      | ✅  | `install-cli.sh`, or a native pacman package (PKGBUILD) |
 
 - **Desktop app (Windows, recommended)**: the full graphical app plus the
   `larpcode` terminal command.
@@ -71,12 +71,14 @@ Run:
 curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh
 ```
 
-The script downloads the latest `larpcode-linux-x64` from the official
+The script detects your architecture (`x86_64` or `aarch64`), downloads the
+matching `larpcode-linux-x64` or `larpcode-linux-arm64` from the official
 Releases page, verifies its SHA-256 checksum against `cli.json`, and installs
 it to `~/.local/bin/larpcode`. Make sure `~/.local/bin` is on your `PATH`, then
 run `larpcode --help` or just `larpcode` to start the TUI in the current
-folder. The published binary is a glibc x86_64 build, which covers Arch Linux
-and most other distributions; musl-based systems are not supported yet.
+folder. The published binaries are glibc builds for x86_64 and aarch64, which
+cover Arch Linux, Arch Linux ARM, and most other distributions; musl-based
+systems and 32-bit ARM are not supported yet.
 
 On Arch you can instead build a native pacman package from a checkout:
 
@@ -143,7 +145,8 @@ $install = irm https://github.com/Tazmyan/LarpCode/releases/latest/download/inst
   inside the app. Your sessions and settings are kept.
 - **CLI only** — `larpcode upgrade` checks the same release feed, downloads the
   matching binary for your platform (`larpcode.exe` on Windows,
-  `larpcode-linux-x64` on Linux), verifies its checksum, and replaces the CLI.
+  `larpcode-linux-x64` / `larpcode-linux-arm64` on Linux), verifies its
+  checksum, and replaces the CLI.
   Open a new terminal afterward. A CLI installed from the Arch package is
   updated with pacman instead.
 - **CLI installed by the desktop app** — update through the desktop app. The
@@ -251,8 +254,8 @@ On Linux, build only the CLI for your own machine with:
 ```bash
 bun install --frozen-lockfile
 OPENCODE_VERSION="$(cat VERSION)" LARPCODE_CLI_DISTRIBUTION=1 \
-  bun run packages/cli/script/build.ts --single --baseline --skip-install --outdir=dist-cli-linux
-./packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode --version
+  bun run packages/cli/script/build.ts --single --skip-install --outdir=dist-cli-linux
+./packages/cli/dist-cli-linux/cli-linux-*/bin/opencode --version
 ```
 
 Arch users can package that build natively with `packaging/arch/PKGBUILD`

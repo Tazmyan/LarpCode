@@ -65,8 +65,20 @@ jobs:
           pacman -Qi larpcode-cli
 
   linux-standalone:
-    name: Standalone Linux CLI
-    runs-on: ubuntu-latest
+    name: Standalone Linux CLI (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+            build_flags: --single --baseline
+            binary: packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            build_flags: --single
+            binary: packages/cli/dist-cli-linux/cli-linux-arm64/bin/opencode
     timeout-minutes: 60
     steps:
       - name: Check out
@@ -86,13 +98,13 @@ jobs:
           LARPCODE_CLI_DISTRIBUTION: "1"
         run: |
           export OPENCODE_VERSION="$(tr -d '[:space:]' < VERSION)"
-          bun run packages/cli/script/build.ts --single --baseline --skip-install --outdir=dist-cli-linux
+          bun run packages/cli/script/build.ts ${{ matrix.build_flags }} --skip-install --outdir=dist-cli-linux
 
       - name: Smoke test binary and install script
         shell: bash
         run: |
           version="$(tr -d '[:space:]' < VERSION)"
-          binary="packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode"
+          binary="${{ matrix.binary }}"
           test "$("$binary" --version)" = "larpcode v$version"
 
           export LARPCODE_INSTALL_DIR="$RUNNER_TEMP/larpcode-bin"

@@ -19,14 +19,26 @@ env:
   LARPCODE_UPDATE_URL: https://github.com/${{ github.repository }}/releases/latest/download/LarpCode-Setup.exe
 
 jobs:
-  # Standalone CLI for Linux x64 (glibc), which covers Arch Linux. The
-  # desktop app stays Windows-only; only the CLI is ported. This job runs
-  # first so the Windows job can fold the Linux binary into cli.json and
-  # SHA256SUMS via script/release-assets.ts.
+  # Standalone CLI for Linux x64 and arm64 (glibc), which covers Arch Linux
+  # and Arch Linux ARM. The desktop app stays Windows-only; only the CLI is
+  # ported. This job runs first so the Windows job can fold the Linux
+  # binaries into cli.json and SHA256SUMS via script/release-assets.ts.
   build-linux-cli:
-    name: build-linux-cli
+    name: build-linux-cli (${{ matrix.arch }})
     if: github.repository == 'Tazmyan/LarpCode'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+            build_flags: --single --baseline
+            binary: packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            build_flags: --single
+            binary: packages/cli/dist-cli-linux/cli-linux-arm64/bin/opencode
     timeout-minutes: 60
     steps:
       - name: Check out
@@ -58,14 +70,14 @@ jobs:
         env:
           OPENCODE_VERSION: ${{ env.LARPCODE_VERSION }}
           LARPCODE_CLI_DISTRIBUTION: "1"
-        # --baseline targets pre-AVX2 x86_64 so the same binary runs on
-        # older Arch installs, matching the Windows CLI build.
-        run: bun run packages/cli/script/build.ts --single --baseline --skip-install --outdir=dist-cli-linux
+        # --baseline (x64 only) targets pre-AVX2 x86_64 so the same binary
+        # runs on older Arch installs, matching the Windows CLI build.
+        run: bun run packages/cli/script/build.ts ${{ matrix.build_flags }} --skip-install --outdir=dist-cli-linux
 
       - name: Smoke test Linux CLI
         shell: bash
         run: |
-          binary="packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode"
+          binary="${{ matrix.binary }}"
           test -x "$binary"
           reported="$("$binary" --version)"
           echo "$reported"
@@ -75,8 +87,8 @@ jobs:
       - name: Upload Linux CLI
         uses: actions/upload-artifact@v4
         with:
-          name: linux-cli
-          path: packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode
+          name: linux-cli-${{ matrix.arch }}
+          path: ${{ matrix.binary }}
           if-no-files-found: error
           retention-days: 7
 
@@ -157,11 +169,17 @@ jobs:
           $env:ISCC = $iscc
           bun run script/stage-installer.ts
 
-      - name: Download Linux CLI
+      - name: Download Linux CLI (x64)
         uses: actions/download-artifact@v4
         with:
-          name: linux-cli
+          name: linux-cli-x64
           path: packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin
+
+      - name: Download Linux CLI (arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-cli-arm64
+          path: packages/cli/dist-cli-linux/cli-linux-arm64/bin
 
       - name: Assemble release assets
         env:
@@ -207,6 +225,7 @@ jobs:
             dist/release/LarpCode-Setup.exe
             dist/release/larpcode.exe
             dist/release/larpcode-linux-x64
+            dist/release/larpcode-linux-arm64
             dist/release/install-cli.ps1
             dist/release/install-cli.sh
             dist/release/cli.json
