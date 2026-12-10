@@ -1,0 +1,102 @@
+# Maintainer: LarpCode contributors
+#
+# Native Arch Linux package for the LarpCode CLI (no desktop app).
+#
+# This PKGBUILD builds the checkout it lives in:
+#
+#   git clone https://github.com/Tazmyan/LarpCode.git
+#   cd LarpCode/packaging/arch
+#   makepkg -si
+#
+# It intentionally has no source=() tarball: the version is read from the
+# checkout's VERSION file so a clone always packages exactly the tree you
+# cloned. To publish this on the AUR, replace the local-tree logic with a
+# release tarball source and a real sha256sums entry.
+#
+# The installed /usr/bin/larpcode is pacman-managed. It is built without the
+# standalone-distribution marker, so `larpcode upgrade` will not try to
+# replace a root-owned file; update it with makepkg/pacman instead.
+
+pkgname=larpcode-cli
+# Resolved relative to this PKGBUILD so `makepkg --printsrcinfo` in a clone
+# reports the checkout's version. Falls back when the file is not present
+# (for example when only the PKGBUILD was copied somewhere else).
+pkgver=$(cat "$(dirname "${BASH_SOURCE[0]}")/../../VERSION" 2>/dev/null || echo 1.0.2)
+pkgrel=1
+pkgdesc="AI coding agent for the terminal (LarpCode CLI, no desktop app)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Tazmyan/LarpCode"
+license=('MIT')
+depends=('glibc')
+makedepends=('bun')
+optdepends=(
+  'tor: rotate a Tor circuit on deep resets'
+  'curl-impersonate: browser TLS fingerprint for opencode.ai requests'
+  'cloudflare-warp-bin: rotate egress IP through Cloudflare WARP'
+)
+provides=('larpcode')
+conflicts=('larpcode' 'larpcode-bin' 'larpcode-cli-bin')
+# Bun-compiled executables embed their payload in the binary; stripping or
+# splitting debug symbols can corrupt that payload.
+options=('!strip' '!debug')
+source=()
+sha256sums=()
+
+_repo_root() {
+  local root
+  root=$(cd "$startdir/../.." && pwd)
+  if [[ ! -f $root/packages/cli/script/build.ts ]]; then
+    echo "PKGBUILD must be run from a LarpCode checkout (packaging/arch)." >&2
+    return 1
+  fi
+  printf '%s' "$root"
+}
+
+build() {
+  local root
+  root=$(_repo_root)
+
+  cd "$root"
+  # Keep Bun's caches inside the build directory instead of the real $HOME,
+  # which also makes the build work in a clean chroot.
+  export BUN_INSTALL_CACHE_DIR="$srcdir/bun-cache"
+  export XDG_CACHE_HOME="$srcdir/cache"
+
+  bun install --frozen-lockfile
+
+  # --single builds only the host target: linux-x64 (glibc) on x86_64 and
+  # linux-arm64 (glibc) on aarch64, which is what Arch and Arch Linux ARM run.
+  OPENCODE_VERSION="$pkgver" \
+  OPENCODE_CHANNEL=prod \
+    bun run packages/cli/script/build.ts --single --skip-install
+}
+
+check() {
+  local root binary reported
+  root=$(_repo_root)
+  case "$CARCH" in
+    x86_64) binary="$root/packages/cli/dist/cli-linux-x64/bin/opencode" ;;
+    aarch64) binary="$root/packages/cli/dist/cli-linux-arm64/bin/opencode" ;;
+    *) echo "Unsupported architecture: $CARCH" >&2; return 1 ;;
+  esac
+
+  reported=$("$binary" --version)
+  if [[ $reported != "larpcode v$pkgver" ]]; then
+    echo "Built CLI reported '$reported', expected 'larpcode v$pkgver'." >&2
+    return 1
+  fi
+}
+
+package() {
+  local root binary
+  root=$(_repo_root)
+  case "$CARCH" in
+    x86_64) binary="$root/packages/cli/dist/cli-linux-x64/bin/opencode" ;;
+    aarch64) binary="$root/packages/cli/dist/cli-linux-arm64/bin/opencode" ;;
+    *) echo "Unsupported architecture: $CARCH" >&2; return 1 ;;
+  esac
+
+  install -Dm755 "$binary" "$pkgdir/usr/bin/larpcode"
+  install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

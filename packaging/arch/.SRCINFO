@@ -1,0 +1,21 @@
+pkgbase = larpcode-cli
+	pkgdesc = AI coding agent for the terminal (LarpCode CLI, no desktop app)
+	pkgver = 1.0.2
+	pkgrel = 1
+	url = https://github.com/Tazmyan/LarpCode
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = bun
+	depends = glibc
+	optdepends = tor: rotate a Tor circuit on deep resets
+	optdepends = curl-impersonate: browser TLS fingerprint for opencode.ai requests
+	optdepends = cloudflare-warp-bin: rotate egress IP through Cloudflare WARP
+	provides = larpcode
+	conflicts = larpcode
+	conflicts = larpcode-bin
+	conflicts = larpcode-cli-bin
+	options = !strip
+	options = !debug
+
+pkgname = larpcode-cli

@@ -39,15 +39,22 @@ export function findWarp(): string | undefined {
 
 export function findTor(): string | undefined {
   const binary = process.platform === "win32" ? "tor.exe" : "tor"
-  const bundled = findBundled("deps", "tor", binary)
-  if (bundled) return bundled
   const override = process.env.LARPCODE_TOR_BIN
   if (override && existsSync(override)) return override
-  return undefined
+  const bundled = findBundled("deps", "tor", binary)
+  if (bundled) return bundled
+  // Linux installs (for example the Arch `tor` package) provide tor on PATH
+  // instead of bundling it next to the executable.
+  return findOnPath([binary])
 }
 
 export function findImpersonate(): string | undefined {
-  return findBundled("deps", "impersonate", "curl-impersonate.exe")
+  const binary = process.platform === "win32" ? "curl-impersonate.exe" : "curl-impersonate"
+  const override = process.env.LARPCODE_CURL_IMPERSONATE
+  if (override && override !== "0" && override.toLowerCase() !== "none" && existsSync(override)) return override
+  const bundled = findBundled("deps", "impersonate", binary)
+  if (bundled) return bundled
+  return findOnPath([binary])
 }
 
 export function findBundled(...parts: string[]): string | undefined {
@@ -113,7 +120,7 @@ export function inspect(): Report {
       name: "Cloudflare WARP",
       installed: Boolean(warp),
       path: warp,
-      detail: warp ?? "You don't have Cloudflare WARP installed (warp-cli.exe not found).",
+      detail: warp ?? "You don't have Cloudflare WARP installed (warp-cli not found).",
       hint: warp
         ? "Auto-rotate can reset your egress IP through WARP."
         : "Install it from https://1.1.1.1/ to rotate your egress IP automatically.",
@@ -123,20 +130,20 @@ export function inspect(): Report {
       name: "Tor",
       installed: Boolean(tor),
       path: tor,
-      detail: tor ?? "Bundled Tor was not found (tor.exe).",
+      detail: tor ?? "Tor was not found (bundled or on PATH).",
       hint: tor
         ? "Deep resets can rotate a Tor circuit when Tor routing is enabled."
-        : "Optional. Deep resets cannot rotate a Tor circuit; WARP rotation still works. Set LARPCODE_TOR_BIN or use the desktop build.",
+        : "Optional. Deep resets cannot rotate a Tor circuit; WARP rotation still works. Install tor (for example `pacman -S tor` on Arch), set LARPCODE_TOR_BIN, or use the desktop build.",
     },
     {
       id: "impersonate",
       name: "curl-impersonate",
       installed: Boolean(impersonate),
       path: impersonate,
-      detail: impersonate ?? "Bundled curl-impersonate was not found.",
+      detail: impersonate ?? "curl-impersonate was not found (bundled or on PATH).",
       hint: impersonate
         ? "opencode.ai requests carry a browser TLS fingerprint."
-        : "Optional. opencode.ai requests fall back to the native TLS fingerprint; the desktop build bundles it.",
+        : "Optional. opencode.ai requests fall back to the native TLS fingerprint; install curl-impersonate or use the desktop build, which bundles it.",
     },
   ]
   return {

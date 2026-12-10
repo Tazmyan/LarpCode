@@ -1,8 +1,9 @@
 # LarpCode
 
-LarpCode is an open-source AI coding app for Windows. It is a community fork of
-[OpenCode](https://github.com/anomalyco/opencode) with a redesigned interface
-and extra tools for working with AI models.
+LarpCode is an open-source AI coding app. The desktop app is for Windows; the
+CLI also runs natively on Linux, including Arch Linux. It is a community fork
+of [OpenCode](https://github.com/anomalyco/opencode) with a redesigned
+interface and extra tools for working with AI models.
 
 It runs on your own machine. Your files and prompts stay local, except for the
 requests you choose to send to an AI provider.
@@ -11,9 +12,10 @@ requests you choose to send to an AI provider.
 
 LarpCode comes in two shapes. Choose one:
 
-- **Desktop app (recommended)** — the full graphical app plus the `larpcode`
-  terminal command.
-- **CLI only** — the terminal UI and `larpcode` command, without the desktop app.
+- **Desktop app (Windows, recommended)** — the full graphical app plus the
+  `larpcode` terminal command.
+- **CLI only (Windows and Linux)** — the terminal UI and `larpcode` command,
+  without the desktop app.
 
 Both use the same LarpCode sessions, settings, and providers.
 
@@ -33,7 +35,40 @@ Only continue if you downloaded the file from the official Releases page above
 (`More info` → `Run anyway`). Release files also include a `SHA256SUMS` file if
 you want to verify your download.
 
-### CLI only
+### CLI only (Linux, including Arch)
+
+Run:
+
+```bash
+curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh
+```
+
+The script downloads the latest `larpcode-linux-x64` from the official
+Releases page, verifies its SHA-256 checksum against `cli.json`, and installs
+it to `~/.local/bin/larpcode`. Make sure `~/.local/bin` is on your `PATH`, then
+run `larpcode --help` or just `larpcode` to start the TUI in the current
+folder. The published binary is a glibc x86_64 build, which covers Arch Linux
+and most other distributions; musl-based systems are not supported yet.
+
+On Arch you can instead build a native pacman package from a checkout:
+
+```bash
+git clone https://github.com/Tazmyan/LarpCode.git
+cd LarpCode/packaging/arch
+makepkg -si
+```
+
+That installs `/usr/bin/larpcode` and is updated with pacman/`makepkg`, not
+`larpcode upgrade`. Optional helpers are picked up from the system when
+installed, for example `pacman -S tor`.
+
+Install a specific CLI version on Linux:
+
+```bash
+curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh -s -- --version 1.0.2
+```
+
+### CLI only (Windows)
 
 Open PowerShell and run:
 
@@ -77,8 +112,10 @@ $install = irm https://github.com/Tazmyan/LarpCode/releases/latest/download/inst
 - **Desktop app** — checks the public LarpCode release feed and offers updates
   inside the app. Your sessions and settings are kept.
 - **CLI only** — `larpcode upgrade` checks the same release feed, downloads the
-  matching `larpcode.exe`, verifies its checksum, and replaces the CLI. Open a
-  new terminal afterward.
+  matching binary for your platform (`larpcode.exe` on Windows,
+  `larpcode-linux-x64` on Linux), verifies its checksum, and replaces the CLI.
+  Open a new terminal afterward. A CLI installed from the Arch package is
+  updated with pacman instead.
 - **CLI installed by the desktop app** — update through the desktop app. The
   bundled CLI does not replace itself.
 
@@ -178,6 +215,18 @@ official `SHASUMS256.txt`.
 
 The version comes from the `VERSION` file. A release tag must be `v` plus that
 version (for example `VERSION` = `1.0.1` and tag `v1.0.1`).
+
+On Linux, build only the CLI for your own machine with:
+
+```bash
+bun install --frozen-lockfile
+OPENCODE_VERSION="$(cat VERSION)" LARPCODE_CLI_DISTRIBUTION=1 \
+  bun run packages/cli/script/build.ts --single --baseline --skip-install --outdir=dist-cli-linux
+./packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode --version
+```
+
+Arch users can package that build natively with `packaging/arch/PKGBUILD`
+(see the CLI section above).
 
 ## Community
 
