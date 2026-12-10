@@ -63,8 +63,14 @@ const targets =
     : singleFlag
       ? allTargets.filter((item) => {
           if (item.os !== process.platform || item.arch !== process.arch) return false
+          // --single is a host build, so it uses the host libc (glibc on
+          // Linux). Without this, `--single --baseline` on Linux also selects
+          // the musl baseline target and fails when the musl native packages
+          // were not installed (--skip-install). Build musl explicitly with
+          // OPENCODE_TARGET=linux-x64-baseline-musl instead.
+          if (item.abi !== undefined) return false
           if (item.avx2 === false) return baselineFlag
-          return item.abi === undefined
+          return true
         })
       : allTargets
 if (!targets.length) throw new Error(`Unknown build target: ${requestedTarget}`)
