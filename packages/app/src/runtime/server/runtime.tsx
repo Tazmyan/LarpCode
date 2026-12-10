@@ -340,7 +340,10 @@ function createServerController(
         await sync.project.refresh()
         projects.touch(location.project.id)
 
-        return list().find((project) => project.id === location.project.id) ?? withLocalMeta(location.project)
+        // location.project is only a {id, directory, canonical} ref, not a full Project; the refreshed
+        // list (already mapped through withLocalMeta) is the source of full projects. Fall back to the
+        // project for this directory in case the server now reports it under a different ID.
+        return list().find((project) => project.id === location.project.id) ?? forDirectory(directory)
       })
       .catch((error) => {
         showToast({
