@@ -47,7 +47,14 @@ export function findTor(): string | undefined {
 }
 
 export function findImpersonate(): string | undefined {
-  return findBundled("deps", "impersonate", "curl-impersonate.exe")
+  const configured = process.env.LARPCODE_CURL_IMPERSONATE
+  if (configured !== undefined) {
+    if (configured === "" || configured === "0" || configured.toLowerCase() === "none") return undefined
+    if (existsSync(configured)) return configured
+  }
+  const bundled = findBundled("deps", "impersonate", "curl-impersonate.exe")
+  if (bundled) return bundled
+  return findOnPath(["curl-impersonate", "curl-impersonate.exe"])
 }
 
 export function findBundled(...parts: string[]): string | undefined {
@@ -133,10 +140,10 @@ export function inspect(): Report {
       name: "curl-impersonate",
       installed: Boolean(impersonate),
       path: impersonate,
-      detail: impersonate ?? "Bundled curl-impersonate was not found.",
+      detail: impersonate ?? "curl-impersonate was not found (bundled or on PATH).",
       hint: impersonate
         ? "opencode.ai requests carry a browser TLS fingerprint."
-        : "Optional. opencode.ai requests fall back to the native TLS fingerprint; the desktop build bundles it.",
+        : "Optional. opencode.ai requests fall back to the native TLS fingerprint. The desktop build bundles it; otherwise put curl-impersonate.exe on PATH or set LARPCODE_CURL_IMPERSONATE.",
     },
   ]
   return {

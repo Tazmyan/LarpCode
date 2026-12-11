@@ -28,12 +28,13 @@ export * as LarpcodeImpersonateFetch from "./larpcode-impersonate-fetch.js"
 // same proxy, so proxy rotation + Chrome JA3 stack together.
 
 import { spawn, execFile } from "node:child_process"
-import { appendFileSync, mkdirSync, statSync } from "node:fs"
+import { appendFileSync, mkdirSync } from "node:fs"
 import { writeFile, unlink } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { homedir, tmpdir } from "node:os"
-import { dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path"
+import { dirname as pathDirname, join as pathJoin } from "node:path"
 import * as LarpcodeSettings from "./larpcode-settings.js"
+import { findImpersonate } from "./larpcode-dependencies.js"
 
 // The fetch underneath our override. Captured when the override installs, not
 // at module load, so an earlier bootstrap patch (Tor, a user proxy wrapper)
@@ -62,54 +63,20 @@ function diag(line: string): void {
 // checked yet.
 let _cachedBin: string | null | undefined
 
-// Candidate layout:
-//   {install}\desktop-pkg\resources\opencode-cli.exe   ← process.execPath
-//   {install}\deps\impersonate\curl-impersonate.exe    ← what we want
-//
-// In dev the layout is:
-//   {repo}/installer-stage/app/desktop-pkg/resources/opencode-cli.exe
-//   {repo}/installer-stage/deps/impersonate/curl-impersonate.exe
-//
-// Walk up from execPath looking for a sibling `deps/impersonate/
-// curl-impersonate.exe`. Covers both.
 function resolveImpersonateBin(): string | null {
   if (_cachedBin !== undefined) return _cachedBin
-  // Explicit override for custom installs and for environments that must
-  // exercise the native path ("none"/"0"/""). Otherwise discover the bundled
-  // binary next to the executable.
   const configured = process.env.LARPCODE_CURL_IMPERSONATE
-  if (configured !== undefined) {
-    if (configured === "" || configured === "0" || configured.toLowerCase() === "none") {
-      _cachedBin = null
-      diag(`[impersonate] disabled by LARPCODE_CURL_IMPERSONATE — using native fetch + free fallback`)
-      return null
-    }
-    try {
-      statSync(configured)
-      _cachedBin = configured
-      diag(`[impersonate] binary resolved from LARPCODE_CURL_IMPERSONATE at ${configured}`)
-      return configured
-    } catch {
-      diag(`[impersonate] LARPCODE_CURL_IMPERSONATE does not exist at ${configured} — using native fetch`)
-      _cachedBin = null
-      return null
-    }
+  if (configured !== undefined && (configured === "" || configured === "0" || configured.toLowerCase() === "none")) {
+    _cachedBin = null
+    diag(`[impersonate] disabled by LARPCODE_CURL_IMPERSONATE — using native fetch + free fallback`)
+    return null
   }
   try {
-    let dir = pathResolve(pathDirname(process.execPath))
-    for (let i = 0; i < 6; i++) {
-      const candidate = pathJoin(dir, "deps", "impersonate", "curl-impersonate.exe")
-      try {
-        statSync(candidate)
-        _cachedBin = candidate
-        diag(`[impersonate] binary resolved at ${candidate}`)
-        return candidate
-      } catch {
-        /* keep walking */
-      }
-      const parent = pathDirname(dir)
-      if (parent === dir) break
-      dir = parent
+    const found = findImpersonate()
+    if (found) {
+      _cachedBin = found
+      diag(`[impersonate] binary resolved at ${found}`)
+      return found
     }
   } catch (e) {
     diag(`[impersonate] resolver error: ${(e as Error).message}`)
@@ -530,6 +497,53 @@ function compactFallbackTools(tools: unknown) {
   return kept.length ? kept : undefined
 }
 
+const POLLINATIONS_MAX_CHARS = 15_000
+
+const messageText = (message: Record<string, unknown>) =>
+  typeof message.content === "string" ? message.content : textOf(message.content)
+
+function fitPollinationsBody(out: Record<string, unknown>) {
+  const messages = out.messages as Record<string, unknown>[]
+  const tools = Array.isArray(out.tools) ? (out.tools as Record<string, unknown>[]) : undefined
+  const size = () => Buffer.byteLength(JSON.stringify({ messages, tools: tools ?? [] }), "utf8")
+  if (size() <= POLLINATIONS_MAX_CHARS) return
+
+  for (;;) {
+    if (size() <= POLLINATIONS_MAX_CHARS) return
+    const index = messages.findIndex(
+      (message, position) => position > 0 && position < messages.length - 1 && message.role !== "system",
+    )
+    if (index < 0) break
+    messages.splice(index, 1)
+  }
+
+  const system = messages.find((message, position) => position > 0 && message.role === "system")
+  while (size() > POLLINATIONS_MAX_CHARS) {
+    if (!system) break
+    const text = messageText(system)
+    if (text.length <= 200) break
+    system.content = truncateText(text, Math.floor(text.length / 2))
+  }
+  if (system && size() > POLLINATIONS_MAX_CHARS) messages.splice(messages.indexOf(system), 1)
+
+  while (tools && tools.length > 1 && size() > POLLINATIONS_MAX_CHARS) tools.pop()
+  if (tools && size() > POLLINATIONS_MAX_CHARS) {
+    delete out.tools
+    delete out.tool_choice
+  }
+
+  while (size() > POLLINATIONS_MAX_CHARS) {
+    const largest = messages.reduce<Record<string, unknown> | undefined>((best, message) => {
+      if (message.role === "system") return best
+      return !best || messageText(message).length > messageText(best).length ? message : best
+    }, undefined)
+    if (!largest) break
+    const text = messageText(largest)
+    if (text.length <= 200) break
+    largest.content = truncateText(text, Math.floor(text.length * 0.7))
+  }
+}
+
 // keep the agent running is to switch the *provider* for the request.
 //
 // This rewrites an OpenAI Chat body into the tiny compatible subset that
@@ -575,6 +589,7 @@ export async function fallbackBody(
       }
       const limit = typeof out.max_tokens === "number" ? out.max_tokens : 2048
       out.max_tokens = Math.min(limit, 2048)
+      fitPollinationsBody(out)
     }
     return JSON.stringify(out)
   } catch {

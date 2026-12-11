@@ -19,8 +19,8 @@ const root = path.resolve(import.meta.dir, "..")
 process.chdir(root)
 
 const DEFAULT_TOR_URL =
-  "https://dist.torproject.org/torbrowser/16.0.1/tor-expert-bundle-windows-x86_64-16.0.1.tar.gz"
-const DEFAULT_TOR_SHA256 = "9eed3c3ff1fe43df034ce360196c9ec95472560d77ff55614d0cd5120edea27b"
+  "https://dist.torproject.org/torbrowser/16.0.4/tor-expert-bundle-windows-x86_64-16.0.4.tar.gz"
+const DEFAULT_TOR_SHA256 = "a604c095282582fb7a466a47c945715f0ea148cbe8bbfe71a070970c702dbbd9"
 const DEFAULT_CURL_URL =
   "https://github.com/lexiforest/curl-impersonate/releases/download/v2.3.2/curl-impersonate-v2.3.2.x86_64-win32.tar.gz"
 const DEFAULT_CURL_SHA256 = "94affc91c64991552403d427cf0e6656ee74f85dcbe58c0ba389f540819f40db"

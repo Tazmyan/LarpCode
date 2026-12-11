@@ -205,6 +205,59 @@ describe("free-limit fallback body", () => {
     expect(parsed.tools).toEqual([{ type: "function", function: { name: "read" } }])
     expect(parsed.max_tokens).toBe(2048)
     expect(parsed.messages.at(-1)?.content).toBe("last")
+    expect(JSON.stringify({ messages: parsed.messages, tools: parsed.tools ?? [] }).length).toBeLessThanOrEqual(15_000)
+  })
+
+  test("sheds oversized tool schemas so the Pollinations fallback is not refused", async () => {
+    const body = Buffer.from(
+      JSON.stringify({
+        messages: [
+          { role: "system", content: "be brief" },
+          { role: "user", content: "read the file" },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: { name: "read", description: "d".repeat(30_000), parameters: { type: "object" } },
+          },
+        ],
+      }),
+    )
+
+    const parsed = JSON.parse((await fallbackBody(body, "openai", false, true)) ?? "{}") as {
+      messages: Array<{ role: string; content: string }>
+      tools?: unknown[]
+    }
+
+    expect(JSON.stringify({ messages: parsed.messages, tools: parsed.tools ?? [] }).length).toBeLessThanOrEqual(15_000)
+    expect(parsed.tools).toBeUndefined()
+    expect(parsed.messages.at(-1)?.content).toBe("read the file")
+  })
+
+  test("shrinks a huge system prompt instead of dropping the fallback directive", async () => {
+    const system = [
+      "base system prompt. ".repeat(200),
+      '<project-agents-md path="builtin://larpcode/AGENTS.md">',
+      "b".repeat(20_000),
+      "</project-agents-md>",
+    ].join("\n")
+    const body = Buffer.from(
+      JSON.stringify({
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: "u".repeat(20_000) },
+        ],
+      }),
+    )
+
+    const parsed = JSON.parse((await fallbackBody(body, "openai", false, true)) ?? "{}") as {
+      messages: Array<{ role: string; content: string }>
+    }
+
+    expect(JSON.stringify({ messages: parsed.messages, tools: [] }).length).toBeLessThanOrEqual(15_000)
+    expect(parsed.messages[0].role).toBe("system")
+    expect(parsed.messages[0].content).toStartWith("Fallback mode:")
+    expect(parsed.messages.at(-1)?.role).toBe("user")
   })
 
   test("keeps the Auto JB block when the Pollinations fallback compacts the system prompt", async () => {
