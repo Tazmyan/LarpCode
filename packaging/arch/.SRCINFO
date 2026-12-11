@@ -1,0 +1,27 @@
+pkgbase = larpcode-cli
+	pkgdesc = AI coding agent for the terminal (LarpCode CLI, no desktop app)
+	pkgver = 1.0.2
+	pkgrel = 2
+	url = https://github.com/Tazmyan/LarpCode
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = bun
+	depends = glibc
+	optdepends = cloudflare-warp-bin: rotate egress IP through Cloudflare WARP (AUR, x86_64 only)
+	provides = larpcode
+	conflicts = larpcode
+	conflicts = larpcode-bin
+	conflicts = larpcode-cli-bin
+	options = !strip
+	options = !debug
+	source_x86_64 = https://archive.torproject.org/tor-package-archive/torbrowser/16.0.3/tor-expert-bundle-linux-x86_64-16.0.3.tar.gz
+	source_x86_64 = https://github.com/lexiforest/curl-impersonate/releases/download/v2.3.2/curl-impersonate-v2.3.2.x86_64-linux-gnu.tar.gz
+	sha256sums_x86_64 = a3fae0d3c263b81ba09e3446bd2af92bc9f8f6edf5bd8f16ab666c6140dc29f7
+	sha256sums_x86_64 = bc9bd2522fe1850dd54c0fff189c8dd606df3f222ab2a905f2dd255123c3f495
+	source_aarch64 = https://archive.torproject.org/tor-package-archive/torbrowser/16.0.3/tor-expert-bundle-linux-aarch64-16.0.3.tar.gz
+	source_aarch64 = https://github.com/lexiforest/curl-impersonate/releases/download/v2.3.2/curl-impersonate-v2.3.2.aarch64-linux-gnu.tar.gz
+	sha256sums_aarch64 = 4252a9635fa7c9ab65bb26568364f76adaf0b7f23a1e60448c2d855afdd3f57b
+	sha256sums_aarch64 = 35a351db883f5ce82945bd8280c727b08e27aa48594d4eb9e091d8c80e936d52
+
+pkgname = larpcode-cli

@@ -32,7 +32,7 @@ import { appendFileSync, mkdirSync, statSync } from "node:fs"
 import { writeFile, unlink } from "node:fs/promises"
 import { createHash } from "node:crypto"
 import { homedir, tmpdir } from "node:os"
-import { dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path"
+import { delimiter as pathDelimiter, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path"
 import * as LarpcodeSettings from "./larpcode-settings.js"
 
 // The fetch underneath our override. Captured when the override installs, not
@@ -96,9 +96,10 @@ function resolveImpersonateBin(): string | null {
     }
   }
   try {
+    const binary = process.platform === "win32" ? "curl-impersonate.exe" : "curl-impersonate"
     let dir = pathResolve(pathDirname(process.execPath))
     for (let i = 0; i < 6; i++) {
-      const candidate = pathJoin(dir, "deps", "impersonate", "curl-impersonate.exe")
+      const candidate = pathJoin(dir, "deps", "impersonate", binary)
       try {
         statSync(candidate)
         _cachedBin = candidate
@@ -110,6 +111,19 @@ function resolveImpersonateBin(): string | null {
       const parent = pathDirname(dir)
       if (parent === dir) break
       dir = parent
+    }
+    // Linux installs (for example the Arch curl-impersonate package) provide
+    // the binary on PATH instead of bundling it next to the executable.
+    for (const directory of (process.env.PATH ?? "").split(pathDelimiter).filter(Boolean)) {
+      const candidate = pathJoin(directory, binary)
+      try {
+        statSync(candidate)
+        _cachedBin = candidate
+        diag(`[impersonate] binary resolved from PATH at ${candidate}`)
+        return candidate
+      } catch {
+        /* keep looking */
+      }
     }
   } catch (e) {
     diag(`[impersonate] resolver error: ${(e as Error).message}`)

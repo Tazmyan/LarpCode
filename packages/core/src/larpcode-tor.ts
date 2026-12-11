@@ -4,7 +4,7 @@ import { spawn } from "node:child_process"
 import { createConnection as netConnect } from "node:net"
 import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path"
+import { delimiter as pathDelimiter, dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path"
 
 // LarpCode portable Tor manager.
 //
@@ -46,14 +46,26 @@ export function torBinaryPath(): string | null {
   // Env var override, useful for the dev harness.
   const envPath = process.env.LARPCODE_TOR_BIN
   if (envPath && existsSync(envPath)) return envPath
+  // Linux installs (for example the Arch `tor` package) provide tor on PATH
+  // instead of bundling it next to the executable.
+  for (const directory of (process.env.PATH ?? "").split(pathDelimiter).filter(Boolean)) {
+    const candidate = pathJoin(directory, binName)
+    if (existsSync(candidate)) return candidate
+  }
   return null
 }
 
 export function geoipPath(): string | null {
   const bin = torBinaryPath()
   if (!bin) return null
-  const g = pathJoin(pathDirname(bin), "geoip")
-  return existsSync(g) ? g : null
+  const candidates = [
+    pathJoin(pathDirname(bin), "geoip"),
+    // System tor packages (Arch, Debian) ship geoip data separately from the
+    // binary: /usr/bin/tor with /usr/share/tor/geoip.
+    pathJoin(pathDirname(bin), "..", "share", "tor", "geoip"),
+    "/usr/share/tor/geoip",
+  ]
+  return candidates.find((candidate) => existsSync(candidate)) ?? null
 }
 
 // Build the torrc on first launch. ControlPort with CookieAuthentication so
@@ -154,6 +166,16 @@ export async function ensureTor(): Promise<EnsureTorResult> {
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
+    // The Linux Tor Expert Bundle ships libevent/OpenSSL next to the tor
+    // binary without an $ORIGIN rpath, so the loader needs the hint. For a
+    // system tor this directory simply has no matching libraries.
+    env:
+      process.platform === "linux"
+        ? {
+            ...process.env,
+            LD_LIBRARY_PATH: [pathDirname(bin), process.env.LD_LIBRARY_PATH].filter(Boolean).join(pathDelimiter),
+          }
+        : process.env,
   })
   // Pipe stdout/stderr to log files so bootstrap progress is observable
   // and failures are diagnosable without tearing tor down.

@@ -1,0 +1,144 @@
+# Maintainer: LarpCode contributors
+#
+# Native Arch Linux package for the LarpCode CLI (no desktop app).
+#
+# This PKGBUILD builds the checkout it lives in:
+#
+#   git clone https://github.com/Tazmyan/LarpCode.git
+#   cd LarpCode/packaging/arch
+#   makepkg -si
+#
+# The CLI itself is built from the checkout (version read from its VERSION
+# file, so a clone packages exactly the tree you cloned); source=() only
+# fetches the pinned Tor and curl-impersonate bundles that ship in the
+# package. To publish this on the AUR, replace the local-tree logic with a
+# release tarball source for the CLI itself.
+#
+# The installed /usr/bin/larpcode is pacman-managed. It is built without the
+# standalone-distribution marker, so `larpcode upgrade` will not try to
+# replace a root-owned file; update it with makepkg/pacman instead.
+
+pkgname=larpcode-cli
+# Resolved relative to this PKGBUILD so `makepkg --printsrcinfo` in a clone
+# reports the checkout's version. Falls back when the file is not present
+# (for example when only the PKGBUILD was copied somewhere else).
+pkgver=$(cat "$(dirname "${BASH_SOURCE[0]}")/../../VERSION" 2>/dev/null || echo 1.0.2)
+pkgrel=2
+pkgdesc="AI coding agent for the terminal (LarpCode CLI, no desktop app)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Tazmyan/LarpCode"
+license=('MIT')
+depends=('glibc')
+makedepends=('bun')
+# Tor and curl-impersonate are bundled under /usr/lib/$pkgname/deps, like
+# the Windows desktop build bundles them. Only WARP stays external: it is a
+# system daemon, not a binary that can ship in a package.
+optdepends=(
+  'cloudflare-warp-bin: rotate egress IP through Cloudflare WARP (AUR, x86_64 only)'
+)
+provides=('larpcode')
+conflicts=('larpcode' 'larpcode-bin' 'larpcode-cli-bin')
+# Bun-compiled executables embed their payload in the binary; stripping or
+# splitting debug symbols can corrupt that payload.
+options=('!strip' '!debug')
+# Pinned optional-dependency bundles, same versions the Windows installer
+# bundles (script/fetch-installer-deps.ts). Tor hashes match the signed
+# sha256sums of the Tor Browser 16.0.3 release.
+_torver=16.0.3
+_curlver=2.3.2
+source_x86_64=(
+  "https://archive.torproject.org/tor-package-archive/torbrowser/$_torver/tor-expert-bundle-linux-x86_64-$_torver.tar.gz"
+  "https://github.com/lexiforest/curl-impersonate/releases/download/v$_curlver/curl-impersonate-v$_curlver.x86_64-linux-gnu.tar.gz"
+)
+source_aarch64=(
+  "https://archive.torproject.org/tor-package-archive/torbrowser/$_torver/tor-expert-bundle-linux-aarch64-$_torver.tar.gz"
+  "https://github.com/lexiforest/curl-impersonate/releases/download/v$_curlver/curl-impersonate-v$_curlver.aarch64-linux-gnu.tar.gz"
+)
+sha256sums_x86_64=(
+  'a3fae0d3c263b81ba09e3446bd2af92bc9f8f6edf5bd8f16ab666c6140dc29f7'
+  'bc9bd2522fe1850dd54c0fff189c8dd606df3f222ab2a905f2dd255123c3f495'
+)
+sha256sums_aarch64=(
+  '4252a9635fa7c9ab65bb26568364f76adaf0b7f23a1e60448c2d855afdd3f57b'
+  '35a351db883f5ce82945bd8280c727b08e27aa48594d4eb9e091d8c80e936d52'
+)
+
+_repo_root() {
+  local root
+  root=$(cd "$startdir/../.." && pwd)
+  if [[ ! -f $root/packages/cli/script/build.ts ]]; then
+    echo "PKGBUILD must be run from a LarpCode checkout (packaging/arch)." >&2
+    return 1
+  fi
+  printf '%s' "$root"
+}
+
+build() {
+  local root
+  root=$(_repo_root)
+
+  cd "$root"
+  # Keep Bun's caches inside the build directory instead of the real $HOME,
+  # which also makes the build work in a clean chroot.
+  export BUN_INSTALL_CACHE_DIR="$srcdir/bun-cache"
+  export XDG_CACHE_HOME="$srcdir/cache"
+
+  bun install --frozen-lockfile
+
+  # --single builds only the host target: linux-x64 (glibc) on x86_64 and
+  # linux-arm64 (glibc) on aarch64, which is what Arch and Arch Linux ARM run.
+  OPENCODE_VERSION="$pkgver" \
+  OPENCODE_CHANNEL=prod \
+    bun run packages/cli/script/build.ts --single --skip-install
+}
+
+check() {
+  local root binary reported
+  root=$(_repo_root)
+  case "$CARCH" in
+    x86_64) binary="$root/packages/cli/dist/cli-linux-x64/bin/opencode" ;;
+    aarch64) binary="$root/packages/cli/dist/cli-linux-arm64/bin/opencode" ;;
+    *) echo "Unsupported architecture: $CARCH" >&2; return 1 ;;
+  esac
+
+  reported=$("$binary" --version)
+  if [[ $reported != "larpcode v$pkgver" ]]; then
+    echo "Built CLI reported '$reported', expected 'larpcode v$pkgver'." >&2
+    return 1
+  fi
+
+  # The bundled helpers must run on this architecture too. The Tor Expert
+  # Bundle has no $ORIGIN rpath, hence LD_LIBRARY_PATH (the CLI sets the
+  # same variable when it spawns tor).
+  LD_LIBRARY_PATH="$srcdir/tor" "$srcdir/tor/tor" --version > /dev/null
+  "$srcdir/curl-impersonate" --version > /dev/null
+}
+
+package() {
+  local root binary
+  root=$(_repo_root)
+  case "$CARCH" in
+    x86_64) binary="$root/packages/cli/dist/cli-linux-x64/bin/opencode" ;;
+    aarch64) binary="$root/packages/cli/dist/cli-linux-arm64/bin/opencode" ;;
+    *) echo "Unsupported architecture: $CARCH" >&2; return 1 ;;
+  esac
+
+  # Real binary plus bundled deps under /usr/lib/$pkgname so the CLI finds
+  # deps/tor and deps/impersonate next to its own executable, exactly like
+  # the Windows install layout. /usr/bin/larpcode is a tiny wrapper (a
+  # symlink would resolve process.execPath to /usr/bin on some runtimes).
+  install -Dm755 "$binary" "$pkgdir/usr/lib/$pkgname/larpcode"
+  install -d "$pkgdir/usr/bin"
+  printf '#!/bin/sh\nexec /usr/lib/%s/larpcode "$@"\n' "$pkgname" > "$pkgdir/usr/bin/larpcode"
+  chmod 755 "$pkgdir/usr/bin/larpcode"
+
+  install -Dm755 "$srcdir/tor/tor" "$pkgdir/usr/lib/$pkgname/deps/tor/tor"
+  install -Dm644 "$srcdir"/tor/lib*.so* -t "$pkgdir/usr/lib/$pkgname/deps/tor/"
+  install -Dm644 "$srcdir/data/geoip" "$srcdir/data/geoip6" -t "$pkgdir/usr/lib/$pkgname/deps/tor/"
+  install -Dm755 "$srcdir/curl-impersonate" "$pkgdir/usr/lib/$pkgname/deps/impersonate/curl-impersonate"
+
+  install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir"/docs/*.txt -t "$pkgdir/usr/share/licenses/$pkgname/tor/"
+  install -Dm644 "$srcdir"/LICENSE* -t "$pkgdir/usr/share/licenses/$pkgname/curl-impersonate/"
+  install -Dm644 "$root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

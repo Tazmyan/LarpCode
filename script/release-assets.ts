@@ -1,15 +1,22 @@
 #!/usr/bin/env bun
 // Assembles and verifies the files attached to a GitHub release.
 //
-// Inputs (produced earlier in the release job):
+// Inputs (produced earlier in the release jobs):
 //   installer/dist/LarpCode-Setup.exe
 //   packages/cli/dist-cli/cli-windows-x64-baseline/bin/opencode.exe
+//   packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode
+//   packages/cli/dist-cli-linux/cli-linux-arm64/bin/opencode
+//     (built by the Linux CLI jobs; required when
+//     LARPCODE_REQUIRE_LINUX_CLI=1, as in the release workflow)
 //   script/install-cli.ps1
+//   script/install-cli.sh
 //
 // Output: dist/release/
 //   LarpCode-Setup.exe
 //   larpcode.exe
+//   larpcode-linux-x64, larpcode-linux-arm64 (when the Linux CLIs were built)
 //   install-cli.ps1
+//   install-cli.sh
 //   LarpCode-<version>-source.zip
 //   update.json
 //   cli.json
@@ -39,7 +46,23 @@ if (!updateUrl.startsWith("https://")) throw new Error(`LARPCODE_UPDATE_URL must
 
 const installer = "installer/dist/LarpCode-Setup.exe"
 const cli = "packages/cli/dist-cli/cli-windows-x64-baseline/bin/opencode.exe"
+// Keyed by `${process.platform}-${process.arch}`, which is what the
+// standalone updater and install-cli.sh look up, so `larpcode upgrade`
+// works on Linux (including Arch and Arch Linux ARM) with no client change.
+const linuxClis = [
+  {
+    key: "linux-x64",
+    source: "packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode",
+    name: "larpcode-linux-x64",
+  },
+  {
+    key: "linux-arm64",
+    source: "packages/cli/dist-cli-linux/cli-linux-arm64/bin/opencode",
+    name: "larpcode-linux-arm64",
+  },
+] as const
 const installScript = "script/install-cli.ps1"
+const linuxInstallScript = "script/install-cli.sh"
 const release = path.join(root, "dist", "release")
 const installerName = "LarpCode-Setup.exe"
 const cliName = "larpcode.exe"
@@ -73,6 +96,20 @@ function sha256(file: string) {
 await require(installer, "installer", 50 * 1024 * 1024)
 await require(cli, "standalone CLI", 20 * 1024 * 1024)
 await require(installScript, "CLI install script", 1024)
+await require(linuxInstallScript, "Linux CLI install script", 1024)
+// The Linux binaries cannot be probed from the Windows job; the Linux jobs
+// run `--version` on them before uploading. Here we only check they exist
+// and are plausibly compiled CLIs, then publish them under stable asset
+// names.
+const includedLinuxClis: (typeof linuxClis)[number][] = []
+for (const linuxCli of linuxClis) {
+  if (await exists(linuxCli.source)) {
+    await require(linuxCli.source, `Linux standalone CLI (${linuxCli.key})`, 20 * 1024 * 1024)
+    includedLinuxClis.push(linuxCli)
+  } else if (process.env.LARPCODE_REQUIRE_LINUX_CLI === "1")
+    throw new Error(`Linux standalone CLI is missing: ${linuxCli.source} (LARPCODE_REQUIRE_LINUX_CLI=1)`)
+  else console.warn(`warning: ${linuxCli.source} not found; release will not include ${linuxCli.name}`)
+}
 
 if (process.platform !== "win32") throw new Error("release-assets.ts runs on Windows")
 const probe = Bun.spawnSync([path.resolve(cli), "--version"])
@@ -89,11 +126,16 @@ await mkdir(release, { recursive: true })
 
 await copyFile(installer, path.join(release, installerName))
 await copyFile(cli, path.join(release, cliName))
+for (const linuxCli of includedLinuxClis) await copyFile(linuxCli.source, path.join(release, linuxCli.name))
 await copyFile(installScript, path.join(release, "install-cli.ps1"))
+await copyFile(linuxInstallScript, path.join(release, "install-cli.sh"))
 await $`git archive --format=zip --prefix=LarpCode-${version}/ -o ${path.join(release, sourceName)} HEAD`
 
 const installerSha = await sha256(path.join(release, installerName))
 const cliSha = await sha256(path.join(release, cliName))
+const linuxCliShas = new Map<string, string>()
+for (const linuxCli of includedLinuxClis)
+  linuxCliShas.set(linuxCli.key, await sha256(path.join(release, linuxCli.name)))
 
 await Bun.write(
   path.join(release, "update.json"),
@@ -109,6 +151,15 @@ await Bun.write(
           url: `https://github.com/${repository}/releases/download/${tag}/${cliName}`,
           sha256: cliSha,
         },
+        ...Object.fromEntries(
+          includedLinuxClis.map((linuxCli) => [
+            linuxCli.key,
+            {
+              url: `https://github.com/${repository}/releases/download/${tag}/${linuxCli.name}`,
+              sha256: linuxCliShas.get(linuxCli.key)!,
+            },
+          ]),
+        ),
       },
     },
     null,
@@ -141,6 +192,13 @@ if (manifest.version !== version) throw new Error("cli.json has the wrong versio
 if (manifest.assets?.["win32-x64"]?.sha256 !== cliSha) throw new Error("cli.json has the wrong CLI sha256")
 if (!manifest.assets?.["win32-x64"]?.url?.endsWith(`/${tag}/${cliName}`)) {
   throw new Error("cli.json has the wrong CLI url")
+}
+for (const linuxCli of includedLinuxClis) {
+  if (manifest.assets?.[linuxCli.key]?.sha256 !== linuxCliShas.get(linuxCli.key))
+    throw new Error(`cli.json has the wrong ${linuxCli.key} CLI sha256`)
+  if (!manifest.assets?.[linuxCli.key]?.url?.endsWith(`/${tag}/${linuxCli.name}`)) {
+    throw new Error(`cli.json has the wrong ${linuxCli.key} CLI url`)
+  }
 }
 
 console.log(`release assets for LarpCode ${version} (${tag}):`)
