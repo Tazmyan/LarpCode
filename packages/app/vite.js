@@ -132,6 +132,28 @@ export default [
   },
   ...tailwind,
   solidPlugin(),
+  {
+    // vite-plugin-solid sets optimizeDeps.rolldownOptions.transform.jsx to "preserve" so Rolldown's
+    // dependency scanner does not inject a React JSX runtime import. That breaks Vite's scan-side
+    // import.meta.glob transform, which transpiles glob-importing .tsx files (e.g. @opencode/ui's
+    // file-icon.tsx) and hands the still-JSX code to Rolldown as moduleType "js", failing with
+    // "[PARSE_ERROR] Unexpected JSX expression". The scan only extracts imports, so transforming JSX
+    // there is safe and does not affect the code served or built (solid's babel transform still owns it).
+    name: "opencode-desktop:scan-jsx",
+    config() {
+      return {
+        optimizeDeps: {
+          // The scan-only JSX transform emits react/jsx-runtime imports; exclude them so the
+          // optimizer does not try to pre-bundle a runtime the app does not have. Scan output is
+          // never executed, only crawled for imports.
+          exclude: ["react/jsx-runtime", "react/jsx-dev-runtime"],
+          rolldownOptions: {
+            transform: { jsx: { development: false } },
+          },
+        },
+      }
+    },
+  },
 ]
 
 export function inlineThemePreload(html) {
