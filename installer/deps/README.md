@@ -24,7 +24,7 @@ curl-impersonate builds and verifies their SHA-256. To review and use newer
 binaries instead, override the URLs (and optional hashes):
 
 ```powershell
-$env:TOR_EXPERT_URL="https://dist.torproject.org/torbrowser/<version>/tor-expert-bundle-windows-x86_64-<version>.tar.gz"
+$env:TOR_EXPERT_URL="https://archive.torproject.org/tor-package-archive/torbrowser/<version>/tor-expert-bundle-windows-x86_64-<version>.tar.gz"
 $env:CURL_IMPERSONATE_URL="https://github.com/lexiforest/curl-impersonate/releases/download/<version>/<asset>.tar.gz"
 bun run script/fetch-installer-deps.ts
 ```

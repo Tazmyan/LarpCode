@@ -18,8 +18,11 @@ import path from "node:path"
 const root = path.resolve(import.meta.dir, "..")
 process.chdir(root)
 
+// dist.torproject.org only keeps the current stable release, so a pinned
+// version disappears as soon as Tor ships an update. The package archive keeps
+// every release at a stable URL, which is why these defaults point there.
 const DEFAULT_TOR_URL =
-  "https://dist.torproject.org/torbrowser/16.0.1/tor-expert-bundle-windows-x86_64-16.0.1.tar.gz"
+  "https://archive.torproject.org/tor-package-archive/torbrowser/16.0.1/tor-expert-bundle-windows-x86_64-16.0.1.tar.gz"
 const DEFAULT_TOR_SHA256 = "9eed3c3ff1fe43df034ce360196c9ec95472560d77ff55614d0cd5120edea27b"
 const DEFAULT_CURL_URL =
   "https://github.com/lexiforest/curl-impersonate/releases/download/v2.3.2/curl-impersonate-v2.3.2.x86_64-win32.tar.gz"
