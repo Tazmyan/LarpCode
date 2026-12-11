@@ -128,7 +128,13 @@ await copyFile(installer, path.join(release, installerName))
 await copyFile(cli, path.join(release, cliName))
 for (const linuxCli of includedLinuxClis) await copyFile(linuxCli.source, path.join(release, linuxCli.name))
 await copyFile(installScript, path.join(release, "install-cli.ps1"))
-await copyFile(linuxInstallScript, path.join(release, "install-cli.sh"))
+// Normalize to LF: this script runs on the Windows release job, where a
+// checkout can hand us a CRLF install-cli.sh, and a CRLF shell script fails
+// on Linux with `set: invalid option: -` / `$'\r': command not found`.
+await Bun.write(
+  path.join(release, "install-cli.sh"),
+  (await readFile(linuxInstallScript, "utf8")).replaceAll("\r\n", "\n"),
+)
 await $`git archive --format=zip --prefix=LarpCode-${version}/ -o ${path.join(release, sourceName)} HEAD`
 
 const installerSha = await sha256(path.join(release, installerName))
@@ -200,6 +206,9 @@ for (const linuxCli of includedLinuxClis) {
     throw new Error(`cli.json has the wrong ${linuxCli.key} CLI url`)
   }
 }
+
+const shippedInstallScript = await readFile(path.join(release, "install-cli.sh"), "utf8")
+if (shippedInstallScript.includes("\r")) throw new Error("install-cli.sh must ship with LF line endings")
 
 console.log(`release assets for LarpCode ${version} (${tag}):`)
 for (const line of sums) {
