@@ -7,7 +7,7 @@
       "dependencies": {
         "@opencode/plugin": "workspace:*",
         "@opencode/script": "workspace:*",
-        "typescript": "catalog:",
+        "typescript": "catalog:"
       },
       "devDependencies": {
         "@ast-grep/cli": "0.44.0",
@@ -24,8 +24,8 @@
         "oxlint": "1.60.0",
         "prettier": "3.6.2",
         "semver": "^7.6.0",
-        "turbo": "2.10.2",
-      },
+        "turbo": "2.10.2"
+      }
     },
     "packages/ai": {
       "name": "@opencode/ai",
@@ -37,7 +37,7 @@
         "@smithy/util-utf8": "4.2.2",
         "aws4fetch": "1.0.20",
         "effect": "catalog:",
-        "google-auth-library": "10.5.0",
+        "google-auth-library": "10.5.0"
       },
       "devDependencies": {
         "@clack/prompts": "1.0.0-alpha.1",
@@ -46,8 +46,8 @@
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
-        "typescript": "catalog:",
-      },
+        "typescript": "catalog:"
+      }
     },
     "packages/app": {
       "name": "@opencode/app",
@@ -82,7 +82,7 @@
         "effect": "catalog:",
         "fuzzysort": "catalog:",
         "qr-scanner": "1.4.2",
-        "solid-js": "catalog:",
+        "solid-js": "catalog:"
       },
       "devDependencies": {
         "@happy-dom/global-registrator": "20.0.11",
@@ -101,8 +101,8 @@
         "tw-animate-css": "1.4.0",
         "vite": "8.2.4",
         "vite-plugin-pwa": "1.3.0",
-        "vite-plugin-solid": "2.11.14",
-      },
+        "vite-plugin-solid": "2.11.14"
+      }
     },
     "packages/cli": {
       "name": "@opencode/cli",
@@ -110,7 +110,7 @@
       "bin": {
         "opencode": "./bin/opencode.cjs",
         "opencode2": "./bin/opencode2.cjs",
-        "larpcode": "./bin/larpcode.cjs",
+        "larpcode": "./bin/larpcode.cjs"
       },
       "dependencies": {
         "@agentclientprotocol/sdk": "1.6.0",
@@ -136,7 +136,7 @@
         "picocolors": "1.1.1",
         "solid-js": "catalog:",
         "web-tree-sitter": "0.25.10",
-        "ws": "8.21.0",
+        "ws": "8.21.0"
       },
       "devDependencies": {
         "@ff-labs/fff-bin-darwin-arm64": "0.10.5",
@@ -167,15 +167,15 @@
         "@yuuang/ffi-rs-win32-x64-msvc": "1.3.2",
         "solid-refresh": "0.6.3",
         "vite": "catalog:",
-        "vite-plugin-solid": "catalog:",
-      },
+        "vite-plugin-solid": "catalog:"
+      }
     },
     "packages/client": {
       "name": "@opencode/client",
       "version": "2.3.0",
       "dependencies": {
         "@opencode/protocol": "workspace:*",
-        "@opencode/schema": "workspace:*",
+        "@opencode/schema": "workspace:*"
       },
       "devDependencies": {
         "@effect/platform-node": "catalog:",
@@ -185,29 +185,29 @@
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
         "effect": "catalog:",
-        "solid-js": "catalog:",
+        "solid-js": "catalog:"
       },
       "peerDependencies": {
         "effect": "catalog:",
-        "solid-js": ">=1.9.0",
+        "solid-js": ">=1.9.0"
       },
       "optionalPeers": [
         "effect",
-        "solid-js",
-      ],
+        "solid-js"
+      ]
     },
     "packages/codemode": {
       "name": "@opencode/codemode",
       "version": "2.3.0",
       "dependencies": {
         "acorn": "8.15.0",
-        "effect": "catalog:",
+        "effect": "catalog:"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
-        "@typescript/native": "catalog:",
-      },
+        "@typescript/native": "catalog:"
+      }
     },
     "packages/core": {
       "name": "@opencode/core",
@@ -250,7 +250,7 @@
         "mime-types": "3.0.2",
         "undici": "8.12.3",
         "which": "6.0.1",
-        "zod": "catalog:",
+        "zod": "catalog:"
       },
       "devDependencies": {
         "@ai-sdk/openai-compatible": "2.0.41",
@@ -270,14 +270,14 @@
         "@types/node": "catalog:",
         "@types/which": "3.0.4",
         "drizzle-kit": "catalog:",
-        "fast-check": "catalog:",
+        "fast-check": "catalog:"
       },
       "peerDependencies": {
-        "@anthropic-ai/claude-agent-sdk": "0.3.301",
+        "@anthropic-ai/claude-agent-sdk": "0.3.301"
       },
       "optionalPeers": [
-        "@anthropic-ai/claude-agent-sdk",
-      ],
+        "@anthropic-ai/claude-agent-sdk"
+      ]
     },
     "packages/desktop": {
       "name": "@opencode/desktop",
@@ -287,7 +287,7 @@
         "electron-context-menu": "5.0.0",
         "electron-log": "^5",
         "electron-updater": "6.8.9",
-        "lighthouse": "13.4.1",
+        "lighthouse": "13.4.1"
       },
       "devDependencies": {
         "@brendonovich/vite-plugin-opencode": "0.1.3",
@@ -315,7 +315,7 @@
         "magic-string": "0.30.21",
         "solid-js": "catalog:",
         "typescript": "catalog:",
-        "vite": "8.2.4",
+        "vite": "8.2.4"
       },
       "optionalDependencies": {
         "@lydell/node-pty-darwin-arm64": "1.2.0-beta.12",
@@ -323,8 +323,8 @@
         "@lydell/node-pty-linux-arm64": "1.2.0-beta.12",
         "@lydell/node-pty-linux-x64": "1.2.0-beta.12",
         "@lydell/node-pty-win32-arm64": "1.2.0-beta.12",
-        "@lydell/node-pty-win32-x64": "1.2.0-beta.12",
-      },
+        "@lydell/node-pty-win32-x64": "1.2.0-beta.12"
+      }
     },
     "packages/function": {
       "name": "@opencode/function",
@@ -333,14 +333,14 @@
         "@octokit/auth-app": "8.0.1",
         "@octokit/rest": "catalog:",
         "hono": "catalog:",
-        "jose": "6.0.11",
+        "jose": "6.0.11"
       },
       "devDependencies": {
         "@cloudflare/workers-types": "catalog:",
         "@tsconfig/node22": "22.0.2",
         "@types/node": "catalog:",
-        "typescript": "catalog:",
-      },
+        "typescript": "catalog:"
+      }
     },
     "packages/gui-plugins": {
       "name": "@opencode/gui-plugins",
@@ -370,7 +370,7 @@
         "fuzzysort": "catalog:",
         "ghostty-web": "github:anomalyco/ghostty-web#e91e38a9ceb13c566ddfa15185a9393849f712a9",
         "knobs": "npm:@kitlangton/knobs@0.4.0-next.22",
-        "solid-js": "catalog:",
+        "solid-js": "catalog:"
       },
       "devDependencies": {
         "@happy-dom/global-registrator": "20.0.11",
@@ -384,14 +384,14 @@
         "electron": "44.9.1",
         "electron-updater": "6.8.9",
         "lighthouse": "13.4.1",
-        "vite": "catalog:",
-      },
+        "vite": "catalog:"
+      }
     },
     "packages/http-recorder": {
       "name": "@opencode/http-recorder",
       "version": "2.3.0",
       "dependencies": {
-        "@effect/platform-node-shared": "catalog:",
+        "@effect/platform-node-shared": "catalog:"
       },
       "devDependencies": {
         "@effect/platform-node": "catalog:",
@@ -400,24 +400,24 @@
         "@types/node": "catalog:",
         "@typescript/native": "catalog:",
         "effect": "catalog:",
-        "typescript": "catalog:",
+        "typescript": "catalog:"
       },
       "peerDependencies": {
-        "effect": "catalog:",
-      },
+        "effect": "catalog:"
+      }
     },
     "packages/httpapi-codegen": {
       "name": "@opencode/httpapi-codegen",
       "version": "2.3.0",
       "dependencies": {
         "effect": "catalog:",
-        "prettier": "3.6.2",
+        "prettier": "3.6.2"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
-        "@typescript/native": "catalog:",
-      },
+        "@typescript/native": "catalog:"
+      }
     },
     "packages/latex": {
       "name": "@opencode/latex",
@@ -425,13 +425,13 @@
       "dependencies": {
         "@opencode/plugin": "workspace:*",
         "@opentui/core": "catalog:",
-        "string-width": "catalog:",
+        "string-width": "catalog:"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
-        "@typescript/native": "catalog:",
-      },
+        "@typescript/native": "catalog:"
+      }
     },
     "packages/merman": {
       "name": "@opencode/merman",
@@ -440,13 +440,13 @@
         "@opencode/plugin": "workspace:*",
         "@opentui/core": "catalog:",
         "entities": "7.0.1",
-        "string-width": "catalog:",
+        "string-width": "catalog:"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
-        "@typescript/native": "catalog:",
-      },
+        "@typescript/native": "catalog:"
+      }
     },
     "packages/nav-menus": {
       "name": "@opencode/nav-menus",
@@ -456,8 +456,8 @@
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
         "happy-dom": "20.11.1",
-        "typescript": "catalog:",
-      },
+        "typescript": "catalog:"
+      }
     },
     "packages/patchmark": {
       "name": "@opencode/patchmark",
@@ -469,8 +469,8 @@
         "commonmark": "0.31.2",
         "commonmark-spec": "0.31.2",
         "micromark": "^4.0.0",
-        "micromark-extension-gfm": "^3.0.0",
-      },
+        "micromark-extension-gfm": "^3.0.0"
+      }
     },
     "packages/plugin": {
       "name": "@opencode/plugin",
@@ -482,7 +482,7 @@
         "@opencode/protocol": "workspace:*",
         "@opencode/schema": "workspace:*",
         "@opencode/util": "workspace:*",
-        "effect": "catalog:",
+        "effect": "catalog:"
       },
       "devDependencies": {
         "@opencode/theme": "workspace:*",
@@ -496,7 +496,7 @@
         "solid-js": "catalog:",
         "typescript": "catalog:",
         "vite": "catalog:",
-        "vite-plugin-solid": "catalog:",
+        "vite-plugin-solid": "catalog:"
       },
       "peerDependencies": {
         "@opencode/theme": "workspace:*",
@@ -505,7 +505,7 @@
         "electron": "*",
         "solid-js": ">=1.9.0",
         "vite": ">=6",
-        "vite-plugin-solid": ">=2.11",
+        "vite-plugin-solid": ">=2.11"
       },
       "optionalPeers": [
         "@opencode/theme",
@@ -514,8 +514,8 @@
         "electron",
         "solid-js",
         "vite",
-        "vite-plugin-solid",
-      ],
+        "vite-plugin-solid"
+      ]
     },
     "packages/plugin-browser": {
       "name": "@opencode/plugin-browser",
@@ -523,68 +523,68 @@
       "dependencies": {
         "@opencode/plugin": "workspace:*",
         "@opencode/schema": "workspace:*",
-        "effect": "catalog:",
+        "effect": "catalog:"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
-        "typescript": "catalog:",
-      },
+        "typescript": "catalog:"
+      }
     },
     "packages/plugins/figma": {
       "name": "@opencode/plugin-figma",
       "version": "2.3.0",
       "dependencies": {
-        "gray-matter": "4.0.3",
+        "gray-matter": "4.0.3"
       },
       "devDependencies": {
         "@tsconfig/bun": "1.0.9",
         "@types/bun": "1.4.3",
-        "@typescript/native": "npm:typescript@7.1.0-beta",
+        "@typescript/native": "npm:typescript@7.1.0-beta"
       },
       "peerDependencies": {
-        "@opencode/plugin": "^2.0.27 || ^0.0.0-dev",
-      },
+        "@opencode/plugin": "^2.0.27 || ^0.0.0-dev"
+      }
     },
     "packages/protocol": {
       "name": "@opencode/protocol",
       "version": "2.3.0",
       "dependencies": {
         "@opencode/schema": "workspace:*",
-        "effect": "catalog:",
+        "effect": "catalog:"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
         "prettier": "3.6.2",
-        "typescript": "catalog:",
-      },
+        "typescript": "catalog:"
+      }
     },
     "packages/schema": {
       "name": "@opencode/schema",
       "version": "2.3.0",
       "dependencies": {
         "@standard-schema/spec": "catalog:",
-        "effect": "catalog:",
+        "effect": "catalog:"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
-        "typescript": "catalog:",
-      },
+        "typescript": "catalog:"
+      }
     },
     "packages/script": {
       "name": "@opencode/script",
       "dependencies": {
-        "semver": "^7.6.3",
+        "semver": "^7.6.3"
       },
       "devDependencies": {
         "@types/bun": "catalog:",
-        "@types/semver": "^7.5.8",
-      },
+        "@types/semver": "^7.5.8"
+      }
     },
     "packages/sdk": {
       "name": "@opencode/sdk",
@@ -596,7 +596,7 @@
         "@opencode/schema": "workspace:*",
         "@opencode/server": "workspace:*",
         "@opencode/util": "workspace:*",
-        "effect": "catalog:",
+        "effect": "catalog:"
       },
       "devDependencies": {
         "@opencode/ai": "workspace:*",
@@ -604,8 +604,8 @@
         "@opencode/protocol": "workspace:*",
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
-        "@typescript/native": "catalog:",
-      },
+        "@typescript/native": "catalog:"
+      }
     },
     "packages/server": {
       "name": "@opencode/server",
@@ -619,7 +619,7 @@
         "@opencode/simulation": "workspace:*",
         "@opencode/util": "workspace:*",
         "drizzle-orm": "catalog:",
-        "effect": "catalog:",
+        "effect": "catalog:"
       },
       "devDependencies": {
         "@opencode/client": "workspace:*",
@@ -628,8 +628,8 @@
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
-        "fast-check": "catalog:",
-      },
+        "fast-check": "catalog:"
+      }
     },
     "packages/session-ui": {
       "name": "@opencode/session-ui",
@@ -651,7 +651,7 @@
         "effect": "catalog:",
         "marked": "catalog:",
         "pele": "1.7.0",
-        "solid-js": "catalog:",
+        "solid-js": "catalog:"
       },
       "devDependencies": {
         "@happy-dom/global-registrator": "20.0.11",
@@ -660,8 +660,8 @@
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
         "vite": "catalog:",
-        "vite-plugin-solid": "catalog:",
-      },
+        "vite-plugin-solid": "catalog:"
+      }
     },
     "packages/simulation": {
       "name": "@opencode/simulation",
@@ -674,14 +674,14 @@
         "@opencode/util": "workspace:*",
         "@opentui/core": "catalog:",
         "effect": "catalog:",
-        "ws": "8.21.0",
+        "ws": "8.21.0"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
         "@types/ws": "8.18.1",
-        "@typescript/native": "catalog:",
-      },
+        "@typescript/native": "catalog:"
+      }
     },
     "packages/stories": {
       "name": "@opencode/stories",
@@ -698,22 +698,22 @@
         "solid-js": "catalog:",
         "typescript": "catalog:",
         "vite": "7.3.7",
-        "vite-plugin-solid": "2.11.12",
-      },
+        "vite-plugin-solid": "2.11.12"
+      }
     },
     "packages/theme": {
       "name": "@opencode/theme",
       "version": "2.3.0",
       "dependencies": {
         "@opentui/core": "catalog:",
-        "effect": "catalog:",
+        "effect": "catalog:"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
         "@typescript/native": "catalog:",
-        "typescript": "catalog:",
-      },
+        "typescript": "catalog:"
+      }
     },
     "packages/tui": {
       "name": "@opencode/tui",
@@ -739,13 +739,13 @@
         "remeda": "catalog:",
         "solid-js": "catalog:",
         "string-width": "catalog:",
-        "strip-ansi": "7.1.2",
+        "strip-ansi": "7.1.2"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
         "@types/bun": "catalog:",
-        "@typescript/native": "catalog:",
-      },
+        "@typescript/native": "catalog:"
+      }
     },
     "packages/ui": {
       "name": "@opencode/ui",
@@ -763,7 +763,7 @@
         "knobs": "npm:@kitlangton/knobs@0.4.0-next.22",
         "marked": "catalog:",
         "solid-list": "catalog:",
-        "solid-sonner": "catalog:",
+        "solid-sonner": "catalog:"
       },
       "devDependencies": {
         "@hona/strobe": "catalog:",
@@ -776,12 +776,12 @@
         "typescript": "catalog:",
         "vite": "catalog:",
         "vite-plugin-icons-spritesheet": "3.0.1",
-        "vite-plugin-solid": "catalog:",
+        "vite-plugin-solid": "catalog:"
       },
       "peerDependencies": {
         "@solidjs/meta": "^0.29.0",
-        "solid-js": "^1.9.8",
-      },
+        "solid-js": "^1.9.8"
+      }
     },
     "packages/util": {
       "name": "@opencode/util",
@@ -809,7 +809,7 @@
         "npm-package-arg": "13.0.2",
         "open": "11.0.4",
         "pacote": "21.5.1",
-        "undici": "8.12.3",
+        "undici": "8.12.3"
       },
       "devDependencies": {
         "@tsconfig/bun": "catalog:",
@@ -820,8 +820,8 @@
         "@types/npmcli__arborist": "6.3.3",
         "@types/pacote": "11.1.8",
         "@typescript/native": "catalog:",
-        "jsqr": "1.4.0",
-      },
+        "jsqr": "1.4.0"
+      }
     },
     "packages/web": {
       "name": "@opencode/web",
@@ -845,18 +845,18 @@
         "shiki": "catalog:",
         "solid-js": "catalog:",
         "toolbeam-docs-theme": "0.4.8",
-        "vscode-languageserver-types": "3.17.5",
+        "vscode-languageserver-types": "3.17.5"
       },
       "devDependencies": {
         "@astrojs/check": "0.9.11",
         "@types/node": "catalog:",
-        "typescript": "catalog:",
-      },
-    },
+        "typescript": "catalog:"
+      }
+    }
   },
   "trustedDependencies": [
     "electron",
-    "esbuild",
+    "esbuild"
   ],
   "patchedDependencies": {
     "@ai-sdk/openai-compatible@2.0.41": "patches/@ai-sdk%2Fopenai-compatible@2.0.41.patch",
@@ -873,7 +873,7 @@
     "app-builder-lib@26.15.7": "patches/app-builder-lib@26.15.7.patch",
     "@corvu/drawer@0.2.4": "patches/@corvu%2Fdrawer@0.2.4.patch",
     "@dnd-kit/dom@0.5.0": "patches/@dnd-kit%2Fdom@0.5.0.patch",
-    "solid-js@1.9.17": "patches/solid-js@1.9.17.patch",
+    "solid-js@1.9.17": "patches/solid-js@1.9.17.patch"
   },
   "overrides": {
     "@effect/platform-node-shared": "catalog:",
@@ -885,7 +885,7 @@
     "bun-types": "1.4.4",
     "effect": "catalog:",
     "open": "11.0.4",
-    "solid-js": "catalog:",
+    "solid-js": "catalog:"
   },
   "catalog": {
     "@cloudflare/workers-types": "4.20251008.0",
@@ -950,7 +950,7 @@
     "typescript": "npm:@typescript/typescript6@6.0.2",
     "vite": "7.3.7",
     "vite-plugin-solid": "2.11.10",
-    "zod": "4.6.7",
+    "zod": "4.6.7"
   },
   "packages": {
     "@agentclientprotocol/sdk": ["@agentclientprotocol/sdk@1.6.0", "", { "peerDependencies": { "zod": "^3.25.0 || ^4.0.0" } }, "sha512-XxXrmX7aZkDgOB0Rg9cu+ZFyiUUc5lF2n9seO3Gc4OR+MTdfZOwIqF6m3LvsmmM8K3qgPmXkDH8/IFM2u9vdcQ=="],
@@ -1497,9 +1497,9 @@
 
     "@ff-labs/fff-bin-win32-x64": ["@ff-labs/fff-bin-win32-x64@0.10.5", "", { "os": "win32", "cpu": "x64" }, "sha512-EvCWb7wLrtCvkziksAnTVxcGa0roaWNC978t4nG3ESKEty/Mvrj8kaLAzqWfuA2Xk+gTW+qisJYxa4FqFnqR0Q=="],
 
-    "@ff-labs/fff-bun": ["@ff-labs/fff-bun@0.10.5", "", { "optionalDependencies": { "@ff-labs/fff-bin-android-arm64": "0.10.5", "@ff-labs/fff-bin-darwin-arm64": "0.10.5", "@ff-labs/fff-bin-darwin-x64": "0.10.5", "@ff-labs/fff-bin-linux-arm64-gnu": "0.10.5", "@ff-labs/fff-bin-linux-arm64-musl": "0.10.5", "@ff-labs/fff-bin-linux-x64-gnu": "0.10.5", "@ff-labs/fff-bin-linux-x64-musl": "0.10.5", "@ff-labs/fff-bin-win32-arm64": "0.10.5", "@ff-labs/fff-bin-win32-x64": "0.10.5" }, "os": [ "!aix", "!sunos", "!freebsd", "!openbsd", ], "cpu": [ "x64", "arm64", ] }, "sha512-n4t5e4mzbEAXO6SyPHx8ajECGvfTZ/y4TNCqvKSwROpcTqfobaq2T+MdsfsKyA+j+B11NmpCVLjVhCTel8iB8Q=="],
+    "@ff-labs/fff-bun": ["@ff-labs/fff-bun@0.10.5", "", { "optionalDependencies": { "@ff-labs/fff-bin-android-arm64": "0.10.5", "@ff-labs/fff-bin-darwin-arm64": "0.10.5", "@ff-labs/fff-bin-darwin-x64": "0.10.5", "@ff-labs/fff-bin-linux-arm64-gnu": "0.10.5", "@ff-labs/fff-bin-linux-arm64-musl": "0.10.5", "@ff-labs/fff-bin-linux-x64-gnu": "0.10.5", "@ff-labs/fff-bin-linux-x64-musl": "0.10.5", "@ff-labs/fff-bin-win32-arm64": "0.10.5", "@ff-labs/fff-bin-win32-x64": "0.10.5" }, "os": [ "!aix", "!sunos", "!freebsd", "!openbsd" ], "cpu": [ "x64", "arm64" ] }, "sha512-n4t5e4mzbEAXO6SyPHx8ajECGvfTZ/y4TNCqvKSwROpcTqfobaq2T+MdsfsKyA+j+B11NmpCVLjVhCTel8iB8Q=="],
 
-    "@ff-labs/fff-node": ["@ff-labs/fff-node@0.10.5", "", { "dependencies": { "ffi-rs": "^1.0.0" }, "optionalDependencies": { "@ff-labs/fff-bin-android-arm64": "0.10.5", "@ff-labs/fff-bin-darwin-arm64": "0.10.5", "@ff-labs/fff-bin-darwin-x64": "0.10.5", "@ff-labs/fff-bin-linux-arm64-gnu": "0.10.5", "@ff-labs/fff-bin-linux-arm64-musl": "0.10.5", "@ff-labs/fff-bin-linux-x64-gnu": "0.10.5", "@ff-labs/fff-bin-linux-x64-musl": "0.10.5", "@ff-labs/fff-bin-win32-arm64": "0.10.5", "@ff-labs/fff-bin-win32-x64": "0.10.5" }, "os": [ "!aix", "!sunos", "!freebsd", "!openbsd", ], "cpu": [ "x64", "arm64", ] }, "sha512-O4KZoO9lZluTqdHUYgd23xpEX/u7G87qQTgUIgtJ4BFTh1x/p243/M6AU2HdSHYWK+vrMRAdDXDzeUW/9rjk3Q=="],
+    "@ff-labs/fff-node": ["@ff-labs/fff-node@0.10.5", "", { "dependencies": { "ffi-rs": "^1.0.0" }, "optionalDependencies": { "@ff-labs/fff-bin-android-arm64": "0.10.5", "@ff-labs/fff-bin-darwin-arm64": "0.10.5", "@ff-labs/fff-bin-darwin-x64": "0.10.5", "@ff-labs/fff-bin-linux-arm64-gnu": "0.10.5", "@ff-labs/fff-bin-linux-arm64-musl": "0.10.5", "@ff-labs/fff-bin-linux-x64-gnu": "0.10.5", "@ff-labs/fff-bin-linux-x64-musl": "0.10.5", "@ff-labs/fff-bin-win32-arm64": "0.10.5", "@ff-labs/fff-bin-win32-x64": "0.10.5" }, "os": [ "!aix", "!sunos", "!freebsd", "!openbsd" ], "cpu": [ "x64", "arm64" ] }, "sha512-O4KZoO9lZluTqdHUYgd23xpEX/u7G87qQTgUIgtJ4BFTh1x/p243/M6AU2HdSHYWK+vrMRAdDXDzeUW/9rjk3Q=="],
 
     "@floating-ui/core": ["@floating-ui/core@1.8.0", "", { "dependencies": { "@floating-ui/utils": "^0.2.12" } }, "sha512-0CIZ5itps/8x7BG8dEIhs53BvCUH2PCoogtakwRTut+Arm58sJooJ0AuZhLw2HJYIR5cMLNPBSS728sPho2khQ=="],
 
@@ -2109,13 +2109,13 @@
 
     "@sentry/cli-darwin": ["@sentry/cli-darwin@2.58.6", "", { "os": "darwin" }, "sha512-udAVvcyfNa0R+95GvPz/+43/N3TC0TYKdkQ7D7jhPSzbcMc7l2fxRNN5yB3UpCA5fWFnW4toeaqwDBhb/Wh3LA=="],
 
-    "@sentry/cli-linux-arm": ["@sentry/cli-linux-arm@2.58.6", "", { "os": [ "linux", "android", "freebsd", ], "cpu": "arm" }, "sha512-pD0LAt5PcUzAinBwvDqc66x9+2CabHEv486yP0gRjWO7SakbaxmfVq/EXd8VLq/Tzi39LAu422UYK1lpW3MILw=="],
+    "@sentry/cli-linux-arm": ["@sentry/cli-linux-arm@2.58.6", "", { "os": [ "linux", "android", "freebsd" ], "cpu": "arm" }, "sha512-pD0LAt5PcUzAinBwvDqc66x9+2CabHEv486yP0gRjWO7SakbaxmfVq/EXd8VLq/Tzi39LAu422UYK1lpW3MILw=="],
 
-    "@sentry/cli-linux-arm64": ["@sentry/cli-linux-arm64@2.58.6", "", { "os": [ "linux", "android", "freebsd", ], "cpu": "arm64" }, "sha512-q8mEcNNmeXMy5i+jWT30TVpH7LcP4HD21CD5XRSPAd/a912HF6EpK0ybf/1USO14WOhoXbAGi9txwaWabSe33g=="],
+    "@sentry/cli-linux-arm64": ["@sentry/cli-linux-arm64@2.58.6", "", { "os": [ "linux", "android", "freebsd" ], "cpu": "arm64" }, "sha512-q8mEcNNmeXMy5i+jWT30TVpH7LcP4HD21CD5XRSPAd/a912HF6EpK0ybf/1USO14WOhoXbAGi9txwaWabSe33g=="],
 
-    "@sentry/cli-linux-i686": ["@sentry/cli-linux-i686@2.58.6", "", { "os": [ "linux", "android", "freebsd", ], "cpu": "ia32" }, "sha512-q8vNJi1eOV/4vxAFWBsEwLHoSYapaZHIf4j76KJGJXFKTkEbsjCOOsKbwUIBTQQhRgV4DFWh3ryfsPS/que4Kg=="],
+    "@sentry/cli-linux-i686": ["@sentry/cli-linux-i686@2.58.6", "", { "os": [ "linux", "android", "freebsd" ], "cpu": "ia32" }, "sha512-q8vNJi1eOV/4vxAFWBsEwLHoSYapaZHIf4j76KJGJXFKTkEbsjCOOsKbwUIBTQQhRgV4DFWh3ryfsPS/que4Kg=="],
 
-    "@sentry/cli-linux-x64": ["@sentry/cli-linux-x64@2.58.6", "", { "os": [ "linux", "android", "freebsd", ], "cpu": "x64" }, "sha512-DZu956Mhi3ZRjTBe1WdbGV46ldVbA8d2rgp/fh51GsI25zjBHah4wZnPTSzpc+YqxU6pJpg579B/r3jrIK530Q=="],
+    "@sentry/cli-linux-x64": ["@sentry/cli-linux-x64@2.58.6", "", { "os": [ "linux", "android", "freebsd" ], "cpu": "x64" }, "sha512-DZu956Mhi3ZRjTBe1WdbGV46ldVbA8d2rgp/fh51GsI25zjBHah4wZnPTSzpc+YqxU6pJpg579B/r3jrIK530Q=="],
 
     "@sentry/cli-win32-arm64": ["@sentry/cli-win32-arm64@2.58.6", "", { "os": "win32", "cpu": "arm64" }, "sha512-nj0Ff/kmAB73EPDhR8B4O9r+NUHK5GkPCkGWC+kXVemqAJWL5jcJ5KdxG0l/S0z6RoEoltID8/43/B+TaMlT7A=="],
 
@@ -2475,7 +2475,7 @@
 
     "@yuuang/ffi-rs-win32-arm64-msvc": ["@yuuang/ffi-rs-win32-arm64-msvc@1.3.2", "", { "os": "win32", "cpu": "arm64" }, "sha512-yhpLcj0qel5VNlpzxPZfNmi7+rEX8444QHjUP6WWLxdRfqPllROu/Cp3OpkBpw3BLdxfcDhWkjWMD5QsJN0Pvg=="],
 
-    "@yuuang/ffi-rs-win32-ia32-msvc": ["@yuuang/ffi-rs-win32-ia32-msvc@1.3.7", "", { "os": "win32", "cpu": [ "x64", "ia32", ] }, "sha512-ifYz+f+giKpT39lKWDru+om6QnA9J7J953ns60xHgB46ESZvPd/Y2W5+PesRNC9U+vnFEiLZ9CNC+R3fBWC1pg=="],
+    "@yuuang/ffi-rs-win32-ia32-msvc": ["@yuuang/ffi-rs-win32-ia32-msvc@1.3.7", "", { "os": "win32", "cpu": [ "x64", "ia32" ] }, "sha512-ifYz+f+giKpT39lKWDru+om6QnA9J7J953ns60xHgB46ESZvPd/Y2W5+PesRNC9U+vnFEiLZ9CNC+R3fBWC1pg=="],
 
     "@yuuang/ffi-rs-win32-x64-msvc": ["@yuuang/ffi-rs-win32-x64-msvc@1.3.2", "", { "os": "win32", "cpu": "x64" }, "sha512-ZL5MJ76n2rjwGo26kCWW7wK6QT/cee00Rx8pfW79pz6vM6jqfhoE7zTnwFiw4aOQUes9+HUc5DeeJ3z+Vb9oLg=="],
 
@@ -5499,6 +5499,6 @@
 
     "rimraf/glob/jackspeak/@isaacs/cliui/wrap-ansi/ansi-styles": ["ansi-styles@6.2.3", "", {}, "sha512-4Dj6M28JB+oAH8kFkTLUo+a2jwOFkuqb3yucU0CANcRRUbxS0cP0nZYCGjcc3BNXwRIsUVmDGgzawme7zvJHvg=="],
 
-    "temp/rimraf/glob/minimatch/brace-expansion/balanced-match": ["balanced-match@1.0.2", "", {}, "sha512-3oSeUO0TMV67hN1AmbXsK4yaqU7tjiHlbxRDZOpH0KW9+CeX4bRAaX0Anxt0tx2MrpRpWwQaPwIlISEJhYU5Pw=="],
+    "temp/rimraf/glob/minimatch/brace-expansion/balanced-match": ["balanced-match@1.0.2", "", {}, "sha512-3oSeUO0TMV67hN1AmbXsK4yaqU7tjiHlbxRDZOpH0KW9+CeX4bRAaX0Anxt0tx2MrpRpWwQaPwIlISEJhYU5Pw=="]
   }
 }
