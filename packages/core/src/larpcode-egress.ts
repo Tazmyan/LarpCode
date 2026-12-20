@@ -10,16 +10,23 @@ import { ensureWarpConnected, rotateWarpEgress } from "@opencode/util/larpcode-w
 import { ensureTor, probeExitIp, signalNewNym } from "./larpcode-tor.js"
 import {
   installGlobalFetchOverride,
-  installTorRoutingDispatcher,
+  installSocksRoutingDispatcher,
   recycleTorPool,
+  recycleWarpPool,
+  TOR_ROUTE,
   uninstallGlobalFetchOverride,
+  WARP_ROUTE,
+  type SocksRoute,
 } from "./larpcode-socks-dispatcher.js"
 
 // One egress rotation entry point for both the automatic free-limit path and
 // the manual reset. The selected route is the persisted `egress` setting:
 //
-//   warp: Cloudflare WARP carries the whole system; rotate its registration
-//         and verify the tunnel is Connected afterwards.
+//   warp: Cloudflare WARP in proxy mode — only opencode.ai traffic is routed
+//         through its local SOCKS5 listener (127.0.0.1:40000); rotate its
+//         registration and verify the daemon is Connected afterwards. The
+//         system routing table is never touched, so remote access to the
+//         machine survives (the old full-tunnel mode captured everything).
 //   tor:  only opencode.ai traffic is routed through the bundled Tor SOCKS
 //         proxy; rotate a circuit and verify the exit address. Every other
 //         app and every BYOK provider keeps the normal connection.
@@ -53,25 +60,24 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-// Switch the process-level fetch path without restarting the sidecar. Installing
-// the Tor router after the TLS-impersonation wrapper makes opencode.ai hosts go
-// through torFetch. Removing it restores the wrapper's own saved native fetch,
-// so the order matters: drop the Tor router first, then the impersonation
-// wrapper, then install a clean wrapper over the real native fetch.
-async function setTorRouting(enabled: boolean): Promise<{ ok: boolean; reason?: string }> {
-  if (!enabled) {
-    uninstallGlobalFetchOverride()
-    uninstallImpersonateFetchOverride()
-    installImpersonateFetchOverride()
-    diag("[egress] tor routing disabled")
-    return { ok: true }
-  }
-  const installed = await installTorRoutingDispatcher()
+// Switch the process-level fetch path to a SOCKS route without restarting
+// the sidecar. The dispatcher + global fetch override send opencode.ai
+// hosts through the route's listener (Tor 9150 / WARP proxy mode 40000);
+// everything else keeps the direct connection. Reinstalling the
+// TLS-impersonation wrapper underneath keeps its saved native fetch honest,
+// so the order matters: drop the egress router first, then the impersonation
+// wrapper, reinstall a clean wrapper over the real native fetch, then put
+// the egress router back on top.
+async function setSocksRouting(route: SocksRoute): Promise<{ ok: boolean; reason?: string }> {
+  const installed = await installSocksRoutingDispatcher(route)
   if (!installed.installed) {
-    return { ok: false, reason: installed.reason ?? "tor dispatcher unavailable" }
+    return { ok: false, reason: installed.reason ?? `${route.label.toLowerCase()} dispatcher unavailable` }
   }
+  uninstallGlobalFetchOverride()
+  uninstallImpersonateFetchOverride()
+  installImpersonateFetchOverride()
   installGlobalFetchOverride()
-  diag("[egress] tor routing enabled")
+  diag(`[egress] ${route.label.toLowerCase()} routing enabled (socks5 127.0.0.1:${route.port})`)
   return { ok: true }
 }
 
@@ -88,7 +94,7 @@ async function rotateTor(): Promise<EgressOutcome> {
     return { status: "skipped", mode: "tor", reason: `tor not ready: ${ensured.reason}` }
   }
 
-  const routed = await setTorRouting(true)
+  const routed = await setSocksRouting(TOR_ROUTE)
   step(`routing=${routed.ok ? "tor" : `failed:${routed.reason ?? "unknown"}`}`)
   if (!routed.ok) {
     return {
@@ -142,10 +148,20 @@ export async function rotateEgress(mode?: Egress): Promise<EgressOutcome> {
   const selected = mode ?? resolved().egress
   if (selected === "tor") return rotateTor()
 
-  // A previous run may have selected Tor. Remove its fetch router before a
-  // WARP rotation so the next request really leaves through WARP.
-  await setTorRouting(false)
+  // Point opencode.ai traffic at WARP's proxy-mode SOCKS listener before
+  // rotating (a previous run may have selected Tor). If the dispatcher
+  // cannot be installed the rotation still proceeds — the daemon-side
+  // identity change is real either way — but it is reported in the steps.
+  const routed = await setSocksRouting(WARP_ROUTE)
   const outcome = await rotateWarpEgress({ log: diag })
+  if (outcome.status !== "skipped") {
+    // Drop keep-alive sockets opened through the old registration so the
+    // next request leaves on the new WARP identity.
+    await recycleWarpPool()
+  }
+  if (!routed.ok && outcome.status !== "skipped") {
+    outcome.steps.unshift(`routing=failed:${routed.reason ?? "unknown"}`)
+  }
   switch (outcome.status) {
     case "rotated":
       return { status: "rotated", mode: "warp", ip_before: outcome.ip_before, ip_after: outcome.ip_after, steps: outcome.steps }
@@ -183,16 +199,22 @@ export async function ensureEgress(log = diag): Promise<{ mode: Egress; ok: bool
       log(`[egress] tor ensure failed: ${ensured.reason}`)
       return { mode, ok: false, detail: ensured.reason }
     }
-    const routed = await setTorRouting(true)
+    const routed = await setSocksRouting(TOR_ROUTE)
     log(`[egress] tor ensure routing=${routed.ok ? "ok" : routed.reason}`)
     return { mode, ok: routed.ok, detail: routed.ok ? "tor routing active" : (routed.reason ?? "tor routing failed") }
   }
-  await setTorRouting(false)
   const ensured = await ensureWarpConnected(log)
   log(`[egress] warp ensure=${ensured.status}`)
+  if (ensured.status !== "connected") {
+    return { mode, ok: false, detail: ensured.reason }
+  }
+  // WARP is up in proxy mode; opencode.ai traffic only rides it once the
+  // SOCKS routing is installed.
+  const routed = await setSocksRouting(WARP_ROUTE)
+  log(`[egress] warp ensure routing=${routed.ok ? "ok" : routed.reason}`)
   return {
     mode,
-    ok: ensured.status === "connected",
-    detail: ensured.status === "connected" ? "WARP connected" : ensured.status === "skipped" ? ensured.reason : ensured.reason,
+    ok: routed.ok,
+    detail: routed.ok ? "WARP connected (proxy mode)" : (routed.reason ?? "warp routing failed"),
   }
 }

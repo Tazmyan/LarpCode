@@ -33,7 +33,7 @@ function diag(line: string): void {
   } catch { /* ignore */ }
 }
 
-function shouldRouteThroughTor(hostname: string): boolean {
+function shouldRouteThroughEgress(hostname: string): boolean {
   if (!hostname) return false
   const h = hostname.toLowerCase()
   return h === "opencode.ai" || h.endsWith(".opencode.ai")
@@ -57,11 +57,11 @@ function shouldRouteThroughTor(hostname: string): boolean {
               ? input.href
               : (input as Request).url
         const host = new URL(url).hostname.toLowerCase()
-        if (shouldRouteThroughTor(host)) {
-          diag(`[bootstrap-fetch] routing ${host} through torFetch`)
-          // Lazy-import torFetch so this file has no heavy deps at load time.
+        if (shouldRouteThroughEgress(host)) {
+          diag(`[bootstrap-fetch] routing ${host} through egressFetch`)
+          // Lazy-import egressFetch so this file has no heavy deps at load time.
           const mod = await import("./larpcode-socks-dispatcher.js")
-          return (await mod.LarpcodeSocksDispatcher.torFetch(input, init)) as Response
+          return (await mod.LarpcodeSocksDispatcher.egressFetch(input, init)) as Response
         }
       } catch (e) {
         diag(`[bootstrap-fetch] ERROR: ${(e as Error).message}, falling through`)

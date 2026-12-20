@@ -317,10 +317,17 @@ export async function probeExitIp(timeoutMs = 20_000): Promise<string | null> {
 }
 
 // Minimal SOCKS5 CONNECT handshake. No auth. Returns a Duplex stream already
-// tunneled to <host>:<port>. Caller wraps with TLS if needed.
-export async function openSocks5(host: string, port: number, timeoutMs = 10_000): Promise<import("node:net").Socket> {
+// tunneled to <host>:<port>. Caller wraps with TLS if needed. `proxyPort`
+// selects the local SOCKS5 listener: the bundled Tor by default, or WARP's
+// proxy-mode listener (WARP_PROXY_PORT) for the WARP egress route.
+export async function openSocks5(
+  host: string,
+  port: number,
+  timeoutMs = 10_000,
+  proxyPort: number = TOR_SOCKS_PORT,
+): Promise<import("node:net").Socket> {
   return new Promise((resolve, reject) => {
-    const sock = netConnect({ host: "127.0.0.1", port: TOR_SOCKS_PORT })
+    const sock = netConnect({ host: "127.0.0.1", port: proxyPort })
     let step: "greet" | "connect" = "greet"
     let buf = Buffer.alloc(0)
     const t = setTimeout(() => {

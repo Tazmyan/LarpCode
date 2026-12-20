@@ -43,7 +43,7 @@ import type { ID, RuntimeInfo } from "./model.js"
 import { Provider } from "./provider.js"
 import { State } from "./state.js"
 import { stringify } from "./tool/runtime.js"
-import { torFetch } from "./larpcode-socks-dispatcher.js"
+import { egressFetch } from "./larpcode-socks-dispatcher.js"
 
 type SDK = any
 type UserContent = Extract<LanguageModelV3Message, { role: "user" }>["content"]
@@ -190,16 +190,18 @@ type Fetch = (input: Parameters<typeof fetch>[0], init?: BunFetchRequestInit) =>
 
 const isFetch = (value: unknown): value is Fetch => typeof value === "function"
 
-// LarpCode sends opencode.ai traffic through the bundled Tor dispatcher, so a rotated exit applies
-// to the Console calls the provider makes on the user's behalf. Everything else keeps the provider's
-// own fetch or the runtime's outbound client. Set LARPCODE_DIAG=1 to log the routing decision.
+// LarpCode sends opencode.ai traffic through the selected egress SOCKS proxy
+// (bundled Tor, or WARP in proxy mode), so a rotated exit applies to the
+// Console calls the provider makes on the user's behalf. Everything else
+// keeps the provider's own fetch or the runtime's outbound client. Set
+// LARPCODE_DIAG=1 to log the routing decision.
 function torOutbound(input: Parameters<typeof fetch>[0], init: BunFetchRequestInit | undefined, outbound: Fetch) {
   try {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
     const host = new URL(url).hostname.toLowerCase()
     if (host === "opencode.ai" || host.endsWith(".opencode.ai")) {
-      diag(`[aisdk-send] tor ${url.slice(0, 120)}`)
-      return torFetch(input, init as RequestInit)
+      diag(`[aisdk-send] egress ${url.slice(0, 120)}`)
+      return egressFetch(input, init as RequestInit)
     }
   } catch (error) {
     diag(`[aisdk-send] ${(error as Error).message}`)
