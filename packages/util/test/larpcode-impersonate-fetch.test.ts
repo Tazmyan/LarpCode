@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import {
+  COMPACT_FALLBACK_BUDGET,
   clearFreeLimit,
   fallbackBody,
+  isRerouteEligible,
   freeRouteStatus,
   installImpersonateFetchOverride,
   onFallbackUsed,
@@ -236,6 +238,53 @@ describe("free-limit fallback body", () => {
     expect(system).toContain("# op spec")
     expect(system).toContain("You are the builder.")
     expect(system).toContain("</project-agents-md>")
+  })
+
+  test("keeps the whole compact body under the Classic API prompt budget", async () => {
+    const big = "x".repeat(20000)
+    const tool = (name: string) => ({
+      type: "function",
+      function: {
+        name,
+        description: "d".repeat(800),
+        parameters: { type: "object", properties: { path: { type: "string", description: "p".repeat(400) } } },
+      },
+    })
+    const body = Buffer.from(
+      JSON.stringify({
+        messages: [
+          {
+            role: "system",
+            content:
+              big + '\n<project-agents-md path="builtin://larpcode/AGENTS.md">\n' + big + "\n</project-agents-md>",
+          },
+          ...Array.from({ length: 10 }, (_, index) => ({ role: "user", content: `${index} ${big}` })),
+          { role: "user", content: "the actual last question" },
+        ],
+        tools: ["read", "write", "edit", "glob", "grep", "shell", "list", "patch", "todowrite", "todoread"].map(tool),
+        max_tokens: 8000,
+      }),
+    )
+
+    const out = (await fallbackBody(body, "openai", false, true)) ?? ""
+    // The provider limit is 16,000 characters counting messages and tools;
+    // the serialized body must stay under our budget with headroom.
+    expect(out.length).toBeLessThanOrEqual(COMPACT_FALLBACK_BUDGET)
+    expect(out.length).toBeLessThan(16000)
+    const parsed = JSON.parse(out) as { messages: Array<{ role: string; content: string }> }
+    expect(parsed.messages.at(-1)?.content).toContain("the actual last question")
+  })
+
+  test("reroutes 413 and quota-shaped 400s, surfaces bare 400s", () => {
+    expect(isRerouteEligible(413, "Payload Too Large")).toBe(true)
+    expect(isRerouteEligible(413, "")).toBe(true)
+    expect(isRerouteEligible(400, '{"error":{"type":"FreeUsageLimitError"}}')).toBe(true)
+    expect(isRerouteEligible(400, "Prompt too long for the free Classic API")).toBe(true)
+    expect(isRerouteEligible(400, "context length exceeded")).toBe(true)
+    expect(isRerouteEligible(429, "usage limit reached")).toBe(true)
+    expect(isRerouteEligible(400, '{"error":"invalid model"}')).toBe(false)
+    expect(isRerouteEligible(401, "FreeUsageLimit")).toBe(false)
+    expect(isRerouteEligible(200, "FreeUsageLimit")).toBe(false)
   })
 
   test("keeps ordinary text and tool messages unchanged", async () => {

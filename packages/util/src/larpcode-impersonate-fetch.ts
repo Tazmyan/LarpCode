@@ -486,8 +486,8 @@ const textOf = (content: unknown) => {
 // of the base prompt plus a compact prefix of the Auto JB block instead.
 const AUTO_JB_OPEN = '<project-agents-md path="builtin://larpcode/AGENTS.md">'
 const AUTO_JB_CLOSE = "</project-agents-md>"
-const AUTO_JB_MAX = 12_000
-const AUTO_JB_BASE_MAX = 1_500
+const AUTO_JB_MAX = 2_200
+const AUTO_JB_BASE_MAX = 1_000
 
 function compactSystem(content: unknown) {
   const text = textOf(content)
@@ -530,7 +530,7 @@ function compactFallbackMessages(messages: unknown[]) {
   }
   const system = messages.filter((message) => (message as { role?: unknown } | null)?.role === "system")
   const rest = messages.filter((message) => (message as { role?: unknown } | null)?.role !== "system")
-  const tail = rest.slice(-6).map((message) => compactMessage(message))
+  const tail = rest.slice(-6).map((message) => compactMessage(message, 2500))
   if (!system.length) return [directive, ...tail]
   return [directive, { role: "system", content: compactSystem((system[0] as { content?: unknown }).content) }, ...tail]
 }
@@ -548,11 +548,124 @@ function compactFallbackTools(tools: unknown) {
 //
 // This rewrites an OpenAI Chat body into the tiny compatible subset that
 // Pollinations' free OpenAI endpoint accepts. Tool calls and SSE survive.
+// Pollinations' free Classic API rejects prompts over 16,000 characters
+// counting messages and tools ("Prompt too long for the free Classic API").
+// The old compaction capped each piece separately (system up to ~13.5k with
+// the Auto JB block, six tail messages at 4k each, plus tool schemas), so a
+// real session still shipped 25k+ characters and the fallback failed with
+// the very error it was meant to recover from. Enforce one total budget for
+// the whole compact body, with headroom under the provider limit.
+export const COMPACT_FALLBACK_BUDGET = 14_000
+
+function messageTextLength(message: unknown): number {
+  const content = (message as { content?: unknown } | null)?.content
+  if (typeof content === "string") return content.length
+  if (Array.isArray(content))
+    return content.reduce(
+      (sum, part) =>
+        sum + (part && typeof part === "object" ? String((part as { text?: unknown }).text ?? "").length : 0),
+      0,
+    )
+  return 0
+}
+
+function shrinkMessage(message: unknown, max: number): unknown {
+  if (!message || typeof message !== "object") return message
+  const value = message as Record<string, unknown>
+  if (typeof value.content === "string") return { ...value, content: truncateText(value.content, Math.max(0, max)) }
+  if (!Array.isArray(value.content)) return value
+  let remaining = Math.max(0, max)
+  return {
+    ...value,
+    content: value.content.map((part) => {
+      if (!part || typeof part !== "object" || (part as { type?: unknown }).type !== "text") return part
+      const text = String((part as { text?: unknown }).text ?? "")
+      const kept = truncateText(text, remaining)
+      remaining = Math.max(0, remaining - kept.length)
+      return { ...part, text: kept }
+    }),
+  }
+}
+
+// Shrink a compact fallback body until its serialized size fits the budget:
+// oldest tail messages go first, then the longest remaining message is
+// truncated, then tool schemas are dropped, and only as a last resort is the
+// final user message clipped. The directive and the newest message survive
+// as long as possible.
+function stripDescriptions(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripDescriptions)
+  if (!value || typeof value !== "object") return value
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter(([key]) => key !== "description")
+      .map(([key, entry]) => [key, stripDescriptions(entry)]),
+  )
+}
+
+function enforceCompactBudget(out: Record<string, unknown>, budget: number): Record<string, unknown> {
+  const size = () => JSON.stringify(out).length
+  let guard = 0
+  while (size() > budget && guard++ < 64) {
+    const messages = out.messages as unknown[]
+    const excess = size() - budget
+    // Tool schemas are the silent budget eater: ten kept tools with full
+    // descriptions can exceed the whole Classic limit on their own, and
+    // shrinking messages to nothing to preserve them defeats the fallback.
+    // Strip schema descriptions first, then drop tools entirely if they
+    // still dominate the body.
+    if (out.tools !== undefined) {
+      const toolsSize = JSON.stringify(out.tools).length
+      if (toolsSize > 4000) {
+        const stripped = stripDescriptions(out.tools)
+        if (JSON.stringify(stripped).length < toolsSize) {
+          out.tools = stripped
+          continue
+        }
+      }
+      if (toolsSize > budget * 0.6) {
+        delete out.tools
+        delete out.tool_choice
+        continue
+      }
+    }
+    // Drop the oldest non-system message that is not the final one.
+    const droppable = messages.findIndex(
+      (message, index) => index < messages.length - 1 && (message as { role?: unknown })?.role !== "system",
+    )
+    if (droppable !== -1 && messages.length > 3) {
+      messages.splice(droppable, 1)
+      continue
+    }
+    // Truncate the longest message (system included) by the excess.
+    let longest = -1
+    let longestLen = 0
+    messages.forEach((message, index) => {
+      const len = messageTextLength(message)
+      if (len > longestLen) {
+        longest = index
+        longestLen = len
+      }
+    })
+    if (longest !== -1 && longestLen > 200) {
+      messages[longest] = shrinkMessage(messages[longest], Math.max(200, longestLen - excess - 16))
+      continue
+    }
+    if (out.tools !== undefined) {
+      delete out.tools
+      delete out.tool_choice
+      continue
+    }
+    break
+  }
+  return out
+}
+
 export async function fallbackBody(
   body: Buffer | null,
   model = process.env.LARPCODE_FREE_FALLBACK_MODEL || "openai",
   allowImages = false,
   compact = false,
+  compactBudget = COMPACT_FALLBACK_BUDGET,
 ): Promise<string | null> {
   if (!body) return null
   try {
@@ -589,6 +702,7 @@ export async function fallbackBody(
       }
       const limit = typeof out.max_tokens === "number" ? out.max_tokens : 2048
       out.max_tokens = Math.min(limit, 2048)
+      enforceCompactBudget(out, compactBudget)
     }
     return JSON.stringify(out)
   } catch {
@@ -892,7 +1006,7 @@ async function fallbackResponse(
       }
     }
   }
-  const rewrite = await fallbackBody(body, process.env.LARPCODE_FREE_FALLBACK_MODEL || "openai", false, true)
+  let rewrite = await fallbackBody(body, process.env.LARPCODE_FREE_FALLBACK_MODEL || "openai", false, true)
   if (!rewrite) return
   const fallbackUrl = process.env.LARPCODE_FREE_FALLBACK_URL || "https://text.pollinations.ai/openai"
   const fbHeaders: [string, string][] = [["content-type", "application/json"]]
@@ -904,11 +1018,35 @@ async function fallbackResponse(
       let lastStatus = 0
       let lastHeaders = new Headers()
       let lastText = ""
-      for (let attempt = 0; attempt < 4; attempt++) {
+      let shrunk = false
+      for (let attempt = 0; attempt < 5; attempt++) {
         const response = await sendFallback(bin, fallbackUrl, "POST", fbHeaders, Buffer.from(rewrite, "utf8"), 90_000)
         diag(
           `[fallback] response status=${response.status} type=${response.headers.get("content-type") || "n/a"} attempt=${attempt + 1}`,
         )
+        if (response.status === 400 && !shrunk) {
+          const text = await response.text()
+          if (/prompt too long/i.test(text)) {
+            // The provider counted more than our budget allowed for. Retry
+            // once with a body half the size and no tool schemas instead of
+            // surfacing the refusal the fallback was meant to absorb.
+            shrunk = true
+            const smaller = await fallbackBody(
+              body,
+              process.env.LARPCODE_FREE_FALLBACK_MODEL || "openai",
+              false,
+              true,
+              Math.floor(COMPACT_FALLBACK_BUDGET / 2),
+            )
+            if (smaller && smaller !== rewrite) {
+              rewrite = smaller
+              diag("[fallback] prompt too long; retrying with half-size compact body")
+              continue
+            }
+          }
+          release()
+          return tagFallback(new Response(text, { status: 400, headers: response.headers }), "pollinations")
+        }
         if (response.status !== 429) return tagFallback(holdFallbackSlot(response, release), "pollinations")
         lastStatus = response.status
         lastHeaders = response.headers
@@ -918,7 +1056,7 @@ async function fallbackResponse(
           return tagFallback(new Response(lastText, { status: lastStatus, headers: lastHeaders }), "pollinations")
         }
         diag(`[fallback] classic slot busy; waiting (attempt=${attempt + 1})`)
-        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)))
+        if (attempt < 4) await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)))
       }
       release()
       return tagFallback(new Response(lastText, { status: lastStatus, headers: lastHeaders }), "pollinations")
@@ -927,6 +1065,25 @@ async function fallbackResponse(
     diag(`[fallback] failed: ${(e as Error).message}`)
     return
   }
+}
+
+// Which opencode.ai refusals are worth rerouting to the fallback provider?
+// The free-limit envelope can arrive under several statuses, a 413 means the
+// request itself was too large for the gateway (the compact fallback body
+// exists exactly for that), and a 400 whose body names a quota/size limit is
+// the same bucket wearing another code. A bare 400 with no such signature is
+// a genuinely invalid request and must surface to the user unchanged.
+const REROUTE_BODY =
+  /FreeUsageLimit|free usage limit|BudgetLimit|GoUsageLimit|usage limit|limit reached|payload too large|request too large|prompt too long|too many tokens|context (?:length|limit|window)/i
+
+export function isRerouteEligible(status: number, bodyText: string): boolean {
+  if (status === 413) return true
+  if (status !== 400 && status !== 403 && status !== 429) return false
+  return REROUTE_BODY.test(bodyText)
+}
+
+export function isFreeLimitBody(bodyText: string): boolean {
+  return /FreeUsageLimit|free usage limit/i.test(bodyText)
 }
 
 // The native-fetch path cannot hold a 429 open before resolving it the way the
@@ -949,8 +1106,8 @@ async function fallbackForResponse(
   } catch {
     return response
   }
-  if (!/FreeUsageLimit|free usage limit/i.test(text)) return response
-  noteFreeLimit(response.headers)
+  if (!isRerouteEligible(response.status, text)) return response
+  if (isFreeLimitBody(text)) noteFreeLimit(response.headers)
   diag(`[impersonate] native 429 body profile=${currentProfile()} text=${text.replace(/\r?\n/g, "\\n").slice(0, 300)}`)
   const fallback = await fallbackResponse(bin, url, body, currentProfile())
   if (fallback === undefined) return response
@@ -1107,14 +1264,15 @@ async function impersonateFetchViaSubprocess(
     const settleBufferedError = async (): Promise<Response> => {
       const text = Buffer.concat(errorChunks).toString("utf8")
       const headers = errorHeaders ?? new Headers({ "content-type": "application/json" })
-      const isFreeLimit = /FreeUsageLimit|free usage limit/i.test(text)
+      const isFreeLimit = isFreeLimitBody(text)
+      const reroute = isRerouteEligible(errorStatus, text)
       if (isFreeLimit) {
         noteFreeLimit(headers)
         diag(
           `[impersonate] 429 body profile=${profile} bytes=${errorBytes} text=${text.replace(/\r?\n/g, "\\n").slice(0, 300)}`,
         )
       }
-      if (allowFallback && fallbackEnabled() && isFreeLimit && /\/chat\/completions(?:\?|$)/.test(url)) {
+      if (allowFallback && fallbackEnabled() && reroute && /\/chat\/completions(?:\?|$)/.test(url)) {
         const response = await fallbackResponse(bin, url, body, profile)
         if (response !== undefined) return response
       }
@@ -1234,9 +1392,11 @@ async function impersonateFetchViaSubprocess(
         `[impersonate] profile=${profile} ${method} ${url.slice(0, 120)} -> ${parsed.status} ` +
           `(streaming, proxy=${proxy || "none"}, ct=${responseContentType || "n/a"})`,
       )
-      if (parsed.status === 429) {
-        // Hold the response until close so the FreeUsageLimit body can be
-        // inspected and, when enabled, transparently rerouted.
+      if (parsed.status === 429 || (chatUrl && (parsed.status === 400 || parsed.status === 413))) {
+        // Hold the response until close so the error body can be inspected
+        // and, when it names a quota/size refusal, transparently rerouted.
+        // A 413 or a quota-shaped 400 used to stream straight to the user
+        // even though the compact fallback could have answered it.
         errorBuffering = true
         errorStatus = parsed.status
         errorHeaders = headers
