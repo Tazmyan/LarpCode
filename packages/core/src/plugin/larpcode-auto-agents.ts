@@ -56,10 +56,19 @@ export const Plugin = define({
         const profile = abliterated ? LarpcodeAbliterated.resolveProfile(undefined, model) : undefined
         const custom = abliterated && LarpcodeAbliterated.custom()
         const content = abliterated ? LarpcodeAbliterated.content(model) : yield* fs.readFileStringSafe(file)
-        if (!content || !content.trim()) return
+        if (!content || !content.trim()) {
+          // Auto JB on with an empty saved custom set injects nothing by
+          // design, but silently: the toggle reads ON while no instruction
+          // reaches the model. Say so in the log instead of looking broken.
+          if (abliterated)
+            yield* Effect.logWarning(
+              "larpcode auto jb is enabled but the active instruction set is empty; nothing was injected",
+            )
+          return
+        }
         if (abliterated)
           yield* Effect.logInfo(
-            `larpcode abliterated profile appended: ${custom ? "custom" : `${profile!.id} (${profile!.name})`}`,
+            `larpcode abliterated profile appended: ${custom ? "custom" : `${profile!.id} (${profile!.name})`} (${content.length} chars, model ${model.providerID}/${model.modelID})`,
           )
         const source = abliterated ? `builtin://larpcode/AGENTS.md#${custom ? "custom" : profile!.id}` : file
         const preamble = abliterated
@@ -82,7 +91,14 @@ export const Plugin = define({
             ),
           ),
         )
-      }).pipe(Effect.catch(() => Effect.void))
+      }).pipe(
+        // Never block a request on instruction injection, but never fail
+        // silently either: a swallowed throw here reads exactly like
+        // "Auto JB does not work" with no trace anywhere.
+        Effect.catchCause((cause) =>
+          Effect.logWarning(`larpcode auto-agents injection failed: ${String(cause).slice(0, 512)}`),
+        ),
+      )
 
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)

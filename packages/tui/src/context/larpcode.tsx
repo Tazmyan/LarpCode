@@ -166,9 +166,23 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
 
     const resetLimits = () =>
       mutate(async () => {
-        // A bare POST is the shallow reset: usage counters clear and sessions stay.
-        await call("/_larpcode/reset-limits", { method: "POST" })
+        // mode=rotate clears usage counters/cooldown and rotates the
+        // selected egress (Tor circuit / WARP registration) while keeping
+        // sessions and projects. The old bare POST never rotated anything,
+        // so the reset looked successful while the exit IP stayed the same.
+        const body = await call<{
+          egress?: {
+            status?: string
+            mode?: string
+            ip_before?: string | null
+            ip_after?: string | null
+            reason?: string
+            error?: string
+            step?: string
+          }
+        }>("/_larpcode/reset-limits?mode=rotate", { method: "POST" })
         await refresh()
+        return body
       })
 
     const retryFreeRoute = () =>

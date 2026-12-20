@@ -264,6 +264,13 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         const service = serviceResult.success
 
         if (!deep) {
+          // mode=rotate is the TUI reset: clear local counters/cooldown AND
+          // rotate the selected egress (new Tor circuit / WARP registration)
+          // without the destructive deep wipe. The bare shallow reset never
+          // touched egress, so CLI users on Tor pressed "Reset usage", got a
+          // success toast, and kept hitting the same shared-pool refusal from
+          // the same exit IP.
+          const rotate = mode === "rotate"
           yield* service.db.run(
             sql`UPDATE session_v2
                    SET cost = 0,
@@ -281,9 +288,12 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
                      'session.usage.recorded@1'
                    )`,
           )
+          const egress = rotate ? yield* Effect.promise(() => rotateEgress()) : undefined
+          if (egress) diagWrite(`[reset] rotate egress=${egress.mode}/${egress.status}`)
           return HttpServerResponse.jsonUnsafe({
             ok: true,
             deep: false,
+            ...(egress ? { egress, warp: egress } : {}),
             freeRoute: LarpcodeImpersonateFetch.freeRouteStatus(),
           })
         }
@@ -502,4 +512,3 @@ function rotateFingerprint(): { nonce: string; ua: string; clientLabel: string; 
     return { error: err }
   }
 }
-

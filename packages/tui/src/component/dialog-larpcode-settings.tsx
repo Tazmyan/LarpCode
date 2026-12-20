@@ -415,13 +415,31 @@ export function DialogLarpcodeSettings() {
     dialog.replace(() => (
       <DialogConfirm
         title="Reset usage limits"
-        message="Clear local usage totals and free-limit cooldowns? Sessions are kept."
+        message="Clear local usage totals and free-limit cooldowns, and rotate the selected egress (new Tor circuit or WARP registration)? Sessions and projects are kept."
         label={{ confirm: "Reset", cancel: "Cancel" }}
         onConfirm={() => {
           void larpcode.resetLimits().then(
-            () => {
+            (body) => {
               limits.load(true)
-              toast.show({ message: "Usage limits reset", variant: "success" })
+              const egress = body?.egress
+              if (egress?.status === "rotated") {
+                toast.show({
+                  message: `Usage reset · ${egress.mode ?? "egress"} IP ${egress.ip_before ?? "?"} → ${egress.ip_after ?? "?"}`,
+                  variant: "success",
+                })
+              } else if (egress) {
+                // Never claim a clean reset when the exit identity did not
+                // move: that mismatch is why reset felt broken on Tor.
+                toast.show({
+                  message:
+                    egress.status === "same_ip"
+                      ? `Usage cleared, but ${egress.mode ?? "egress"} exit IP is unchanged (${egress.ip_after ?? "?"})`
+                      : `Usage cleared, but egress ${egress.status}: ${egress.reason ?? egress.error ?? "unknown"}`,
+                  variant: "warning",
+                })
+              } else {
+                toast.show({ message: "Usage limits reset", variant: "success" })
+              }
               dialog.replace(() => <DialogLarpcodeSettings />)
             },
             (error) => toast.error(error),
