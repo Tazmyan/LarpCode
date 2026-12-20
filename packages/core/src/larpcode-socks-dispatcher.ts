@@ -3,6 +3,7 @@ export * as LarpcodeSocksDispatcher from "./larpcode-socks-dispatcher.js"
 import { openSocks5, TOR_SOCKS_PORT } from "./larpcode-tor.js"
 import { WARP_PROXY_PORT } from "@opencode/util/larpcode-warp"
 import { resolved } from "@opencode/util/larpcode-settings"
+import { findWarp } from "@opencode/util/larpcode-dependencies"
 import * as tlsMod from "node:tls"
 import type * as net from "node:net"
 import { appendFileSync, mkdirSync } from "node:fs"
@@ -362,8 +363,17 @@ export function warpFetch(input: Parameters<typeof globalThis.fetch>[0], init?: 
 // Route through whichever egress the settings select right now. This is what
 // provider/bootstrap call sites should use: in WARP mode opencode.ai must
 // ride the WARP proxy-mode SOCKS listener, not Tor's.
-export function egressFetch(input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit): Promise<Response> {
-  return socksFetch(resolved().egress === "tor" ? TOR_ROUTE : WARP_ROUTE, input, init)
+export async function egressFetch(input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit): Promise<Response> {
+  if (resolved().egress === "tor") return socksFetch(TOR_ROUTE, input, init)
+  if (!findWarp()) {
+    // WARP is optional: without warp-cli there is no proxy-mode listener,
+    // and the pre-proxy-mode behavior was a direct connection. Keep that
+    // instead of pointing opencode.ai at a dead port.
+    diag("[egressFetch] warp-cli not installed; direct connection")
+    const undici = (await import("undici")) as typeof import("undici")
+    return undici.fetch(input as never, init as never) as Promise<Response>
+  }
+  return socksFetch(WARP_ROUTE, input, init)
 }
 
 // Reset a route's fetch agent so the next call opens a fresh tunnel (useful

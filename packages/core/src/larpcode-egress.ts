@@ -148,19 +148,18 @@ export async function rotateEgress(mode?: Egress): Promise<EgressOutcome> {
   const selected = mode ?? resolved().egress
   if (selected === "tor") return rotateTor()
 
-  // Point opencode.ai traffic at WARP's proxy-mode SOCKS listener before
-  // rotating (a previous run may have selected Tor). If the dispatcher
-  // cannot be installed the rotation still proceeds — the daemon-side
-  // identity change is real either way — but it is reported in the steps.
-  const routed = await setSocksRouting(WARP_ROUTE)
+  // Rotate first, then point opencode.ai traffic at WARP's proxy-mode SOCKS
+  // listener (a previous run may have selected Tor).
   const outcome = await rotateWarpEgress({ log: diag })
-  if (outcome.status !== "skipped") {
+  if (outcome.status !== "skipped" && outcome.status !== "failed") {
+    // Only point opencode.ai at the WARP listener once WARP is actually up
+    // in proxy mode; installing it first would strand traffic on a dead
+    // port when warp-cli is missing or the rotation fails.
+    const routed = await setSocksRouting(WARP_ROUTE)
+    if (!routed.ok) outcome.steps.unshift(`routing=failed:${routed.reason ?? "unknown"}`)
     // Drop keep-alive sockets opened through the old registration so the
     // next request leaves on the new WARP identity.
     await recycleWarpPool()
-  }
-  if (!routed.ok && outcome.status !== "skipped") {
-    outcome.steps.unshift(`routing=failed:${routed.reason ?? "unknown"}`)
   }
   switch (outcome.status) {
     case "rotated":
