@@ -357,6 +357,18 @@ async function connectWarp(
   }
   log(`[warp] proxy port ${WARP_PROXY_PORT} code=${port.code}`)
 
+  if (mode.code !== 0 || port.code !== 0) {
+    // Fail closed: connecting now would bring up the full tunnel this
+    // module exists to avoid (old warp-cli without proxy mode, or port
+    // 40000 already taken by another app). Leave WARP disconnected and
+    // report the exact step instead.
+    const failed = mode.code !== 0 ? "mode proxy" : `proxy port ${WARP_PROXY_PORT}`
+    const detail = oneLine((mode.code !== 0 ? mode : port).stdout || (mode.code !== 0 ? mode : port).stderr)
+    steps.push(`connect aborted: ${failed} failed (${detail})`)
+    log(`[warp] connect aborted: ${failed} failed; not connecting full-tunnel`)
+    return { state: "disconnected", raw: `${failed} failed: ${detail}` }
+  }
+
   const connected = await runWarp(warp, ["connect"], 20_000)
   steps.push(`connect code=${connected.code} out=${oneLine(connected.stdout || connected.stderr)}`)
   log(`[warp] connect code=${connected.code}`)
