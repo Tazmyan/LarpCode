@@ -58,6 +58,12 @@ import { recordHttp413 } from "./http413-diagnostics.js"
 import { recordHttp429 } from "./http429-diagnostics.js"
 import { waitEgressReady } from "./larpcode-egress-service.js"
 import { coreOnly, forgetTrim, knownTrim, learnTrim } from "./larpcode-tool-trim.js"
+import {
+  COMPACT_RETRY_BUDGET,
+  compactChatBody,
+  isCompactRetryEligible,
+  isPromptTooLong,
+} from "./larpcode-compact-retry.js"
 
 type SDK = any
 type UserContent = Extract<LanguageModelV3Message, { role: "user" }>["content"]
@@ -352,8 +358,6 @@ function withToolTrim(send: Fetch, providerID: string): Fetch {
       return send(input, init)
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return send(input, init)
-    const tools = (parsed as { tools?: unknown }).tools
-    if (!Array.isArray(tools) || tools.length === 0) return send(input, init)
     const original = parsed
     let trimmed = knownTrim(providerID, original) ? coreOnly(original) : undefined
     let response = await send(input, trimmed ? withRequestBody(init, JSON.stringify(trimmed.chat)) : init)
@@ -372,6 +376,30 @@ function withToolTrim(send: Fetch, providerID: string): Fetch {
     if (trimmed && trimCandidate(response.status)) {
       const text = await cloneText(response)
       if (trimRefusal(response.status, text)) forgetTrim(providerID, original)
+    }
+    // A 413, or a 400 naming a quota/size limit, means the request itself was
+    // too large for the free tier. Retry once with a compact body under the
+    // 14,000-character budget instead of surfacing the refusal; a bare 400
+    // surfaces unchanged. If the provider still counts the compact body as
+    // too long, retry once more at half size.
+    if (response.status === 413 || response.status === 400) {
+      const text = await cloneText(response)
+      if (isCompactRetryEligible(response.status, text)) {
+        const compact = compactChatBody(original)
+        if (compact) {
+          await response.body?.cancel().catch(() => undefined)
+          diag(`[compact-retry] status=${response.status} retrying with ${compact.length}-character body`)
+          response = await send(input, withRequestBody(init, compact))
+          if (response.status === 400 && isPromptTooLong(await cloneText(response))) {
+            const smaller = compactChatBody(original, Math.floor(COMPACT_RETRY_BUDGET / 2))
+            if (smaller && smaller !== compact) {
+              await response.body?.cancel().catch(() => undefined)
+              diag(`[compact-retry] prompt too long; retrying with half-size ${smaller.length}-character body`)
+              response = await send(input, withRequestBody(init, smaller))
+            }
+          }
+        }
+      }
     }
     return response
   }
