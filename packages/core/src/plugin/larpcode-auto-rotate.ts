@@ -19,6 +19,7 @@ import { Cause, Effect, Exit } from "effect"
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { burnCurrentEgressIp, burnEgressIp, rotateEgress, type RotationOutcome } from "../larpcode-egress-service.js"
+import { recycleSystemWarp, type SystemWarpOutcome } from "../larpcode-system-warp.js"
 import { resetUsageAndRotate } from "../larpcode-usage-reset.js"
 import { Database } from "../database/database.js"
 import { SessionExecution } from "../session/execution.js"
@@ -271,6 +272,7 @@ let probeStore: ProbeStore | undefined
 
 const sleepers = new Set<() => void>()
 let rotateOverride: (() => Promise<RotationOutcome>) | undefined
+let systemWarpOverride: ((options?: { cancelled?: () => boolean }) => Promise<SystemWarpOutcome>) | undefined
 let controllerFailure: string | undefined
 
 type AutoResetServices = {
@@ -288,6 +290,7 @@ type AutoResetTrigger = {
 
 type AutoResetRotationResult = {
   readonly egress?: RotationOutcome
+  readonly systemWarp?: SystemWarpOutcome
   readonly probe?: ProbeState
   readonly rounds: number
   readonly recovered: boolean
@@ -302,9 +305,9 @@ type AutoResetPlan =
   | { readonly kind: "rotate"; readonly mode: RotationMode }
   | { readonly kind: "wait" }
 
-// Kept separate from the legacy waiter/controller state so
-// resetAutoRotateState() (called by the reset helper during a wave) never
-// clears the wave's own guards or generation.
+// Kept separate from the legacy waiter/controller state so the reset helper
+// called inside a wave never clears the wave's own guards or generation.
+// An explicit external resetAutoRotateState() call clears both.
 const autoState = {
   generation: 0,
   running: false,
@@ -966,6 +969,53 @@ function fallbackFailure(mode: RotationMode, error: unknown): RotationOutcome {
     ip_after: null,
     steps: [],
     error: error instanceof Error ? error.message : String(error),
+  }
+}
+
+function systemWarpSummary(outcome: SystemWarpOutcome | undefined): string {
+  if (!outcome) return "none"
+  if (outcome.status === "skipped") return `skipped:${outcome.reason}`
+  if (outcome.status === "failed") return `failed:${outcome.step}`
+  return outcome.status
+}
+
+function systemWarpCleanupLabel(outcome: SystemWarpOutcome): string {
+  if (outcome.status !== "failed") return "none"
+  if (!outcome.cleanup.attempted) return "not-attempted"
+  return outcome.cleanup.connected ? "connected" : "failed"
+}
+
+async function safeSystemWarp(options: { cancelled?: () => boolean }): Promise<SystemWarpOutcome> {
+  try {
+    const outcome = systemWarpOverride
+      ? await systemWarpOverride(options)
+      : await recycleSystemWarp(options)
+    if (
+      outcome &&
+      (outcome.status === "skipped" ||
+        outcome.status === "rotated" ||
+        outcome.status === "same_ip" ||
+        outcome.status === "failed")
+    ) {
+      return outcome
+    }
+    return {
+      status: "failed",
+      step: "exception",
+      error: "System Cloudflare One Client controller returned an invalid outcome.",
+      steps: [],
+      cleanup: { attempted: false, connected: false },
+    }
+  } catch (error) {
+    const cancelled = options.cancelled?.() === true
+    return {
+      status: "failed",
+      step: cancelled ? "cancelled" : "exception",
+      error: `System Cloudflare One Client controller failed: ${error instanceof Error ? error.message : String(error)}`,
+      steps: [],
+      ...(cancelled ? { cancelled: true } : {}),
+      cleanup: { attempted: false, connected: false },
+    }
   }
 }
 
@@ -1674,7 +1724,9 @@ function startAutoResetLoop(ctx: ProbeContext, services: AutoResetServices): voi
 function autoResetReset(services: AutoResetServices) {
   return resetUsageAndRotate({
     db: services.db,
-    afterCounters: resetAutoRotateState,
+    // Only the legacy controller state resets here; clearing autoState would
+    // advance its generation and cancel the active wave from inside itself.
+    afterCounters: clearAutoRotateState,
     burnCurrent: false,
     rotate: false,
     manual: false,
@@ -1745,6 +1797,7 @@ async function autoResetRotateUntilClear(
   const model = state.probeModel ?? Model.Ref.parse(PROBE_MODEL)
   const retryDelayMs = Math.max(0, timing.autoRotateRetryDelayMs)
   let egress: RotationOutcome | undefined
+  let systemWarp: SystemWarpOutcome | undefined
   let probe: ProbeState | undefined
   let rounds = 0
   let step: string | undefined
@@ -1758,6 +1811,7 @@ async function autoResetRotateUntilClear(
 
   const stoppedResult = (): AutoResetRotationResult => ({
     ...(egress ? { egress } : {}),
+    ...(systemWarp ? { systemWarp } : {}),
     ...(probe ? { probe } : {}),
     rounds,
     recovered: false,
@@ -1776,6 +1830,34 @@ async function autoResetRotateUntilClear(
     const plan = autoResetPlan(url)
     if (plan.kind !== "rotate" || plan.mode !== mode) return stoppedResult()
     rounds += 1
+    if (mode === "warp") {
+      // The installed Cloudflare One Client is a separate exit from the
+      // app-scoped WARP tunnel. Recycle it first and keep that order strict so
+      // a failure never burns an app-scoped identity or prompts early.
+      const warp = await safeSystemWarp({ cancelled: () => gen !== autoState.generation })
+      systemWarp = warp
+      writeDiag(
+        `[auto-reset] system-warp round=${rounds} mode=${mode} result=${systemWarpSummary(warp)} step=${warp.status === "failed" ? warp.step : "none"} cleanup=${systemWarpCleanupLabel(warp)} error=${sanitizeDiagValue("error" in warp ? warp.error : undefined)}`,
+      )
+      if (gen !== autoState.generation) return stoppedResult()
+      if (warp.status === "failed") {
+        step = `system-warp-${warp.step}`
+        error = warp.error
+        probe = "failed"
+        if (warp.cancelled || warp.step === "cancelled") return stoppedResult()
+        if (rounds >= maxAttempts) break
+        if (!(await waitRetry())) return stoppedResult()
+        continue
+      }
+      if (warp.status === "same_ip") {
+        step = "system-warp-same_ip"
+        error = "System Cloudflare One Client reconnected with the same exit identity."
+        probe = "limit"
+        if (rounds >= maxAttempts) break
+        if (!(await waitRetry())) return stoppedResult()
+        continue
+      }
+    }
     // rotateEgress uses blue/green candidate verification and only adopts after
     // the replacement tunnel is healthy; it also registers a fresh identity.
     const outcome = await safeRotate(mode)
@@ -1790,6 +1872,7 @@ async function autoResetRotateUntilClear(
         // instead of burning the remaining budget against the same limit.
         return {
           egress,
+          ...(systemWarp ? { systemWarp } : {}),
           ...(probe ? { probe } : {}),
           rounds,
           recovered: false,
@@ -1837,6 +1920,7 @@ async function autoResetRotateUntilClear(
     if (gen !== autoState.generation) {
       return {
         egress,
+        ...(systemWarp ? { systemWarp } : {}),
         ...(result.state ? { probe: result.state } : {}),
         rounds,
         recovered: false,
@@ -1850,7 +1934,15 @@ async function autoResetRotateUntilClear(
       return stoppedResult()
     }
     probe = result.state
-    if (result.state === "ok") return { egress, probe: "ok", rounds, recovered: true }
+    if (result.state === "ok") {
+      return {
+        egress,
+        ...(systemWarp ? { systemWarp } : {}),
+        probe: "ok",
+        rounds,
+        recovered: true,
+      }
+    }
     if (result.state === "limit") {
       // Still limited on the fresh address: burn it, drop the spent probe chat
       // and retest on a clean chat after the next rotation.
@@ -1869,6 +1961,7 @@ async function autoResetRotateUntilClear(
   }
   return {
     ...(egress ? { egress } : {}),
+    ...(systemWarp ? { systemWarp } : {}),
     ...(probe ? { probe } : {}),
     rounds,
     recovered: false,
@@ -1910,12 +2003,13 @@ async function runAutoResetPass(
   if (gen !== autoState.generation || !plan) return {}
   if (plan.kind === "wait") {
     writeDiag(
-      `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=wait egress=none probe=none rounds=0 recovered=false step=none error=egress_not_settled retry_after_ms=0 participants=none`,
+      `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=wait egress=none system_warp=none probe=none rounds=0 recovered=false step=none error=egress_not_settled retry_after_ms=0 participants=none`,
     )
     return {}
   }
 
   let egress: RotationOutcome | undefined
+  let systemWarp: SystemWarpOutcome | undefined
   let probe: ProbeState | undefined
   let rounds = 0
   let recovered = false
@@ -1938,6 +2032,7 @@ async function runAutoResetPass(
     const rotated = await autoResetRotateUntilClear(ctx, url, plan.mode, gen)
     if (gen !== autoState.generation) return {}
     egress = rotated.egress ?? egress
+    systemWarp = rotated.systemWarp ?? systemWarp
     probe = rotated.probe ?? probe
     rounds = rotated.rounds
     recovered = rotated.recovered
@@ -1950,7 +2045,7 @@ async function runAutoResetPass(
           ? retryAfterMs
           : undefined
       writeDiag(
-        `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=rotate:${plan.mode} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} recovered=false reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryValue ?? 0} participants=none`,
+        `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=rotate:${plan.mode} egress=${egress?.status ?? "skipped"} system_warp=${systemWarpSummary(systemWarp)} probe=${probe ?? "none"} rounds=${rounds} recovered=false reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryValue ?? 0} participants=none`,
       )
       return retryValue !== undefined ? { retryAfterMs: retryValue } : {}
     }
@@ -1961,7 +2056,7 @@ async function runAutoResetPass(
   const participants = await collectAutoResetParticipants(ctx, gen, triggers, active)
   if (gen !== autoState.generation) return {}
   writeDiag(
-    `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=${plan.kind === "rotate" ? `rotate:${plan.mode}` : "counters"} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} recovered=${plan.kind === "rotate" ? recovered : "counters"} reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryAfterMs ?? 0} participants=${participants.join(",") || "none"}`,
+    `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=${plan.kind === "rotate" ? `rotate:${plan.mode}` : "counters"} egress=${egress?.status ?? "skipped"} system_warp=${systemWarpSummary(systemWarp)} probe=${probe ?? "none"} rounds=${rounds} recovered=${plan.kind === "rotate" ? recovered : "counters"} reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryAfterMs ?? 0} participants=${participants.join(",") || "none"}`,
   )
 
   for (const sessionID of participants) {
@@ -2076,6 +2171,7 @@ async function collectAutoResetParticipants(
 export type AutoRotateTestOverrides = {
   readonly timing?: Partial<AutoRotateTiming>
   readonly rotate?: () => Promise<RotationOutcome>
+  readonly systemWarp?: (options?: { cancelled?: () => boolean }) => Promise<SystemWarpOutcome>
   readonly failController?: string
 }
 
@@ -2112,10 +2208,12 @@ function clearAutoRotateState(): void {
  * Clear auto-rotate cooldown, probe and waiting-chat state after a usage-limit
  * reset. Waiting chats resume directly, the persisted probe store (including
  * its reused session and last spent address) is removed, and any controller
- * still running is invalidated without touching tunnels or sessions.
+ * still running (legacy or auto-reset, including a system WARP recycle) is
+ * invalidated without touching tunnels or sessions.
  */
 export function resetAutoRotateState(): void {
   clearAutoRotateState()
+  clearAutoResetState()
 }
 
 /** Test seam: clear module state and pending waits without touching processes. */
@@ -2124,6 +2222,7 @@ export function _resetAutoRotateForTests(overrides: AutoRotateTestOverrides = {}
   clearAutoResetState()
   timing = { ...DEFAULT_TIMING, ...overrides.timing }
   rotateOverride = overrides.rotate
+  systemWarpOverride = overrides.systemWarp
   controllerFailure = overrides.failController
 }
 

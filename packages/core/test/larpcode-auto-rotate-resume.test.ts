@@ -12,6 +12,7 @@ const envKeys = [
   "LARPCODE_AUTO_RESET",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_RESUME_AFTER_ROTATION",
+  "LARPCODE_SYSTEM_WARP",
 ] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof envKeys)[number],
@@ -31,6 +32,7 @@ import { SessionExecution } from "@opencode/core/session/execution"
 // Legacy resume suites run with the auto-reset master switch off.
 const legacyEnv = (): void => {
   process.env.LARPCODE_AUTO_RESET = "0"
+  process.env.LARPCODE_SYSTEM_WARP = "0"
 }
 const provideAutoResetServices = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(

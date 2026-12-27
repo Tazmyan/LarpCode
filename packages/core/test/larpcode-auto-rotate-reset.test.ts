@@ -15,6 +15,7 @@ const envKeys = [
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_RESUME_AFTER_ROTATION",
+  "LARPCODE_SYSTEM_WARP",
   "NO_PROXY",
   "no_proxy",
 ] as const
@@ -43,6 +44,11 @@ const dbRuns: string[] = []
 let dbFail = false
 let rotateWarpCalls = 0
 let rotateWarpOverride: ((options: any) => Promise<any>) | undefined
+let systemWarpCalls = 0
+let systemWarpOptions: Array<{ cancelled?: () => boolean } | undefined> = []
+let systemWarpOverride: ((options?: { cancelled?: () => boolean }) => Promise<any>) | undefined
+const order: string[] = []
+const diagFile = path.join(root, "opencode", "log", "larpcode-diag.log")
 type ProbeReply = "ok" | "limit" | "unknown"
 let probeReplies: ProbeReply[] = []
 let probeSeq = 0
@@ -238,6 +244,11 @@ beforeEach(async () => {
   dbFail = false
   rotateWarpCalls = 0
   rotateWarpOverride = undefined
+  systemWarpCalls = 0
+  systemWarpOptions = []
+  systemWarpOverride = undefined
+  order.length = 0
+  fs.rmSync(diagFile, { force: true })
   probeReplies = []
   probeSeq = 0
   probeMessageSeq = 0
@@ -245,8 +256,17 @@ beforeEach(async () => {
   probeMessages.clear()
   probeCreated.length = 0
   probeRemoved.length = 0
-  plugin._resetAutoRotateForTests({ timing: FAST_RESET })
+  plugin._resetAutoRotateForTests({
+    timing: FAST_RESET,
+    systemWarp: async (options) => {
+      systemWarpCalls += 1
+      systemWarpOptions.push(options)
+      if (systemWarpOverride) return await systemWarpOverride(options)
+      return { status: "skipped", reason: "disabled", steps: [] }
+    },
+  })
   for (const key of envKeys.slice(1)) delete process.env[key]
+  process.env.LARPCODE_SYSTEM_WARP = "0"
   process.env.XDG_DATA_HOME = root
   rotation.resetRotationLimit()
   history.resetEgressHistory()
@@ -1046,5 +1066,244 @@ describe("autoReset loop guards", () => {
 
     expect(promptCalls.map((call) => call.sessionID)).toEqual(["ses_a", "ses_b"])
     expect(dbRuns).toHaveLength(4)
+  })
+})
+
+function readResetDiag(): string {
+  return fs.existsSync(diagFile) ? fs.readFileSync(diagFile, "utf8") : ""
+}
+
+function rotatedSystem(ipBefore = "203.0.113.50", ipAfter = "203.0.113.60") {
+  return {
+    status: "rotated" as const,
+    steps: ["status", "trace-before", "disconnect", "trace-off", "register", "connect", "trace-on"],
+    cli: "C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe",
+    ipBefore,
+    ipAfter,
+  }
+}
+
+function failedSystem(step: string, extra: Record<string, unknown> = {}) {
+  return {
+    status: "failed" as const,
+    step,
+    error: `system ${step} failed`,
+    steps: ["status"],
+    cli: "C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe",
+    cleanup: { attempted: true, connected: true },
+    ...extra,
+  }
+}
+
+function sameIpSystem(ip = "2a09:bac5:40f7:7eb::ca:1d2") {
+  return {
+    status: "same_ip" as const,
+    steps: ["status", "trace-before", "disconnect", "trace-off", "register", "connect", "trace-on"],
+    cli: "C:\\Program Files\\Cloudflare\\Cloudflare WARP\\warp-cli.exe",
+    ipBefore: ip,
+    ipAfter: ip,
+  }
+}
+
+describe("autoReset system Cloudflare One Client recycle", () => {
+  test("recycles system WARP before the app-scoped rotation, probes once and sends one continue", async () => {
+    warpReady("203.0.113.5")
+    sessions.set("ses_chat", {})
+    systemWarpOverride = async () => {
+      order.push("system")
+      return rotatedSystem()
+    }
+    rotateWarpOverride = async (options: any) => {
+      order.push("rotate")
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: "203.0.113.9",
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: "203.0.113.9" },
+      }
+    }
+    promptHook = () => {
+      order.push("prompt")
+      return undefined
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "auto reset prompt")
+    await sleep(30)
+
+    expect(order).toEqual(["system", "rotate", "prompt"])
+    expect(systemWarpCalls).toBe(1)
+    expect(rotateWarpCalls).toBe(1)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(typeof systemWarpOptions[0]?.cancelled).toBe("function")
+    expect(systemWarpOptions[0]?.cancelled?.()).toBe(false)
+    const diag = readResetDiag()
+    expect(diag).toContain("[auto-reset] system-warp round=1 mode=warp result=rotated step=none cleanup=none error=none")
+    expect(diag).toContain("plan=rotate:warp egress=rotated system_warp=rotated probe=ok rounds=1 recovered=true")
+  })
+
+  test("system WARP failure retries inside the wave before app rotation and one probe", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, autoRotateMaxAttempts: 2 },
+      systemWarp: async () => {
+        systemWarpCalls += 1
+        return systemWarpCalls === 1 ? failedSystem("disconnect") : rotatedSystem()
+      },
+    })
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after system retry")
+    await sleep(20)
+
+    expect(systemWarpCalls).toBe(2)
+    expect(rotateWarpCalls).toBe(1)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    const diag = readResetDiag()
+    expect(diag).toContain("round=1 mode=warp result=failed:disconnect step=disconnect cleanup=connected error=system disconnect failed")
+    expect(diag).toContain("round=2 mode=warp result=rotated step=none")
+  })
+
+  test("system WARP same_ip retries inside the wave before app rotation", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, autoRotateMaxAttempts: 2 },
+      systemWarp: async () => {
+        systemWarpCalls += 1
+        return systemWarpCalls === 1 ? sameIpSystem() : rotatedSystem()
+      },
+    })
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after same_ip retry")
+    await sleep(20)
+
+    expect(systemWarpCalls).toBe(2)
+    expect(rotateWarpCalls).toBe(1)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(readResetDiag()).toContain("round=1 mode=warp result=same_ip step=none cleanup=none")
+  })
+
+  test("system WARP failures block app rotation and exhaust the attempt budget without continue", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, autoRotateMaxAttempts: 2 },
+      systemWarp: async () => {
+        systemWarpCalls += 1
+        return failedSystem("register", { cleanup: { attempted: true, connected: false, error: "still down" } })
+      },
+    })
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => systemWarpCalls === 2, "two system attempts")
+    await sleep(60)
+
+    expect(systemWarpCalls).toBe(2)
+    expect(rotateWarpCalls).toBe(0)
+    expect(probeCreated).toHaveLength(0)
+    expect(promptCalls).toHaveLength(0)
+    const diag = readResetDiag()
+    expect(diag).toContain("round=2 mode=warp result=failed:register step=register cleanup=failed error=system register failed")
+    expect(diag).toContain("plan=rotate:warp egress=skipped system_warp=failed:register probe=failed rounds=2 recovered=false")
+    expect(diag).toContain("step=system-warp-register")
+  })
+
+  test("system WARP same_ip blocks app rotation and withholds continue when it never changes", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, autoRotateMaxAttempts: 2 },
+      systemWarp: async () => {
+        systemWarpCalls += 1
+        return sameIpSystem()
+      },
+    })
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => systemWarpCalls === 2, "two same_ip attempts")
+    await sleep(60)
+
+    expect(systemWarpCalls).toBe(2)
+    expect(rotateWarpCalls).toBe(0)
+    expect(probeCreated).toHaveLength(0)
+    expect(promptCalls).toHaveLength(0)
+    const diag = readResetDiag()
+    expect(diag).toContain("plan=rotate:warp egress=skipped system_warp=same_ip probe=limit rounds=2 recovered=false")
+    expect(diag).toContain("step=system-warp-same_ip")
+  })
+
+  test("cancelled system WARP recovery stops the wave and never rotates, probes or prompts", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    let afterCancel = false
+    let beforeCancel = true
+    plugin._resetAutoRotateForTests({
+      timing: FAST_RESET,
+      systemWarp: async (options) => {
+        systemWarpCalls += 1
+        beforeCancel = options?.cancelled?.() === true
+        plugin.resetAutoRotateState()
+        afterCancel = options?.cancelled?.() === true
+        return failedSystem("cancelled", { cancelled: true, cleanup: { attempted: true, connected: true } })
+      },
+    })
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => systemWarpCalls === 1, "cancelled system attempt")
+    await sleep(60)
+
+    expect(beforeCancel).toBe(false)
+    expect(afterCancel).toBe(true)
+    expect(systemWarpCalls).toBe(1)
+    expect(rotateWarpCalls).toBe(0)
+    expect(probeCreated).toHaveLength(0)
+    expect(promptCalls).toHaveLength(0)
+    expect(readResetDiag()).toContain("result=failed:cancelled step=cancelled cleanup=connected")
+  })
+
+  test("Tor auto-reset never invokes the system WARP controller", async () => {
+    process.env.LARPCODE_EGRESS = "tor"
+    state.setEgressSnapshot({ mode: "tor", phase: "ready", exitIp: "198.51.100.8" })
+    sessions.set("ses_chat", {})
+    let torRotations = 0
+    plugin._resetAutoRotateForTests({
+      timing: FAST_RESET,
+      rotate: async () => {
+        torRotations += 1
+        order.push("tor")
+        return {
+          status: "rotated",
+          mode: "tor",
+          ip_before: "198.51.100.8",
+          ip_after: "203.0.113.77",
+          steps: ["new tor circuit"],
+        }
+      },
+      systemWarp: async () => {
+        systemWarpCalls += 1
+        return rotatedSystem()
+      },
+    })
+    promptHook = () => {
+      order.push("prompt")
+      return undefined
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "tor prompt")
+    await sleep(20)
+
+    expect(systemWarpCalls).toBe(0)
+    expect(torRotations).toBe(1)
+    expect(order).toEqual(["tor", "prompt"])
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(readResetDiag()).not.toContain("system-warp round=")
   })
 })

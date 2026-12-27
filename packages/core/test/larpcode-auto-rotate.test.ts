@@ -12,6 +12,7 @@ const envKeys = [
   "LARPCODE_AUTO_RESET",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_RESUME_AFTER_ROTATION",
+  "LARPCODE_SYSTEM_WARP",
   "NO_PROXY",
   "no_proxy",
 ] as const
@@ -34,6 +35,7 @@ import { SessionExecution } from "@opencode/core/session/execution"
 // auto-reset master switch is pinned off here; the auto-reset suite covers it.
 const legacyEnv = (): void => {
   process.env.LARPCODE_AUTO_RESET = "0"
+  process.env.LARPCODE_SYSTEM_WARP = "0"
 }
 const provideAutoResetServices = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(

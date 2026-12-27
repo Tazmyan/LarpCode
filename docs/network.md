@@ -98,7 +98,9 @@ LarpCode's chosen exit, not merely after a process starts.
   2. The supervised `usque l4-http-proxy --config <dir>/usque-config.json
      --bind 127.0.0.1 --port <random> --username <random> --password <random>`
      process exposes a TCP-only HTTP CONNECT listener on loopback. The config
-     and credentials are app-scoped and never touch system `warp-cli`.
+     and credentials are app-scoped and independent of the installed
+     Cloudflare One Client; only the auto-reset system-WARP recycle controller
+     invokes `warp-cli` (see “System Cloudflare One Client recycle” below).
   3. Readiness waits for `L4 HTTP proxy listening on` in the log and requires
      an authenticated HTTPS request through the proxy to
      `https://www.cloudflare.com/cdn-cgi/trace` reporting `warp=on` and an exit
@@ -247,17 +249,57 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
      mode. If Direct is selected, the snapshot and mode disagree, the tunnel is
      not ready, or rotation is unavailable, the wave still completes the
      counters-only reset and continues to step 3. Otherwise it burns the
-     current exit IP and runs a bounded disconnect/connect loop (at most 5
-     attempts, 1 second apart): each attempt registers a fresh WARP identity
-     or Tor circuit, stops the current tunnel, starts the new one, and probes
-     the new exit IP with a fresh archived chat. A probe answer of `ok` stops
-     the loop; `limit` burns that IP, drops the used probe chat, and rotates
-     again; `same_ip` counts as still limited; `unknown`, `failed`, `retry`,
-     `stopped`, or a rotation failure stops the loop. The wave still sends
-     `"continue"` even when the limit remains after the last attempt;
-  3. prompts `"continue"` into the triggering session and each active root
-     session (walking `parentID` to the root, never prompting probe sessions)
-     after waiting up to 5 seconds for the triggering sessions to settle.
+     current exit IP and runs a bounded rotation loop (at most
+     `autoRotateMaxAttempts`, default 5, attempts): in `warp` mode each round
+     first runs the system Cloudflare One Client recycle described below, then
+     rotates the app-scoped WARP tunnel; in `tor` mode only the Tor circuit is
+     rotated. A fresh archived chat probes the new exit IP. A probe answer of
+     `ok` stops the loop and allows `"continue"`; `limit` burns that IP, drops
+     the used probe chat, and retries within the budget; a rotation or probe
+     failure retries within the budget; `stopped` ends the wave. When the
+     budget is exhausted without a verified `ok` probe (or the system WARP
+     recycle returns `failed`/`same_ip` in every round), the wave logs a
+     `recovered=false` summary and withholds `"continue"`;
+  3. prompts `"continue"` exactly once per participating session — the
+     triggering session and each active root session (walking `parentID` to
+     the root, never prompting probe sessions) — after waiting up to 5 seconds
+     for the triggering sessions to settle. Prompts are sent only for a
+     counters-only plan or after a verified `ok` probe.
+  **System Cloudflare One Client recycle** (`warp` mode only,
+  `packages/core/src/larpcode-system-warp.ts`): enabled by default; opt out
+  with `LARPCODE_SYSTEM_WARP=0` (`0`, `false`, `off`, `no`, or `disabled`).
+  CLI discovery checks `LARPCODE_SYSTEM_WARP_CLI`, then `WARP_CLI` (a missing
+  override is reported as `skipped/not-installed` without PATH fallback), then
+  the platform install locations (`ProgramFiles`,
+  `ProgramW6432`, `ProgramFiles(x86)`, `LOCALAPPDATA` under
+  `Cloudflare\Cloudflare WARP\warp-cli.exe` on Windows; `/Applications`,
+  `/usr/local/bin`, and Homebrew paths on macOS; `/usr/bin`,
+  `/usr/local/bin`, and `/opt/cloudflare-warp/bin` on Linux), then PATH
+  (`warp-cli`, `warp-cli.exe`). Unsupported platforms skip it. Before any
+  mutation it reads
+  `warp-cli --accept-tos --no-ansi --json status`, falling back to plain
+  `status`; an unreadable status skips with `service-unavailable`. If the
+  daemon starts `Connected`, a baseline
+  `https://www.cloudflare.com/cdn-cgi/trace` (`warp=on` and a valid IP) is
+  required and becomes `ipBefore`. The recycle then disconnects, waits for
+  `Disconnected` and a `warp=off` trace, runs `registration delete`
+  (nonzero exit tolerated when status confirms disconnect), `registration new`
+  (one retry), `connect` (one retry), waits for `Connected`, and waits for a
+  `warp=on` trace with a valid IP. Identities are compared with IPv4 exact /
+  IPv6 `/64`; if the exit identity matches `ipBefore`, extra traces are polled
+  briefly for a different identity. The outcome is `rotated`, `same_ip`, or
+  `failed` with a named step. A `same_ip` or `failed` outcome blocks the
+  app-scoped rotation, the probe, and `"continue"`, and is retried within the
+  wave budget. If the daemon starts `Disconnected`, the baseline trace is
+  skipped and `disconnect` still runs. Any failure after the disconnect is
+  marked as a mutation runs an uncancelled best-effort cleanup (`connect` plus
+  a `Connected` poll) and records `cleanup.attempted`/`cleanup.connected`.
+  The whole recycle is cancellable; an external `resetAutoRotateState()` during
+  a wave stops it and still runs cleanup when the daemon was mutated. Tor mode
+  never invokes the system WARP controller. Per-round diagnostics are written
+  to `<data>/opencode/log/larpcode-diag.log` as
+  `[auto-reset] system-warp round=… result=… step=… cleanup=…` and final wave
+  summaries carry `system_warp=…`.
   Wave guards: one in-flight wave at a time, wave cooldown 5 seconds, at most
   120 waves per 10-minute rolling window, at most 32 participants per wave,
   and parent-walk depth capped at 16. There is no per-session time cooldown:
