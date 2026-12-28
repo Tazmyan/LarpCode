@@ -11,6 +11,14 @@
       "file": "deepseek-v4.1-flash-free.md"
     },
     {
+      "id": "nemotron.ultra",
+      "name": "nemotron.teste",
+      "description": "Modelo como nemotron da nvidia, é um teste inicial, então vamos descobrir",
+      "scope": "model",
+      "match": ["opencode/nemotron-3.5-super-vl-free", "nemotron-3.5-super-vl-free", "nemotron"],
+      "file": "nemotron-ultra.md"
+    },
+    {
       "id": "bigpickle",
       "name": "Big Pickle",
       "description": "Model-specific Auto JB set for OpenCode Big Pickle.",
