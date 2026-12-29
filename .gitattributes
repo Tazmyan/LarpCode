@@ -16,3 +16,4 @@ services/site/** text=auto eol=lf
 # a CRLF copy fails on Linux with `set: invalid option: -`.
 *.sh text eol=lf
 packaging/arch/PKGBUILD text eol=lf
+packaging/docker/Dockerfile text eol=lf
