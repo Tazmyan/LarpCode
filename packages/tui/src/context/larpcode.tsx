@@ -1,5 +1,6 @@
 import { createEffect, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
+import { refreshEgressClient } from "@opencode/util/larpcode-egress-client"
 import { createSimpleContext } from "./helper"
 import { useClient } from "./client"
 import { errorMessage } from "../util/error"
@@ -257,6 +258,34 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
         `/_larpcode/egress/diagnostics${includeBridges ? "?includeBridges=1" : ""}`,
       )
 
+    // The fetch wrapper reads the process-local egress snapshot on every
+    // request, and this process also runs the updater. The egress event carries
+    // public state only, so refresh the credential-bearing snapshot from the
+    // authenticated loopback descriptor whenever egress changes or the
+    // connection comes back (the server can replace the port and password on a
+    // managed reconnect). Coalesce concurrent refreshes; rerun once more if
+    // another update arrived while one was in flight.
+    let refreshingEgress = false
+    let egressRefreshQueued = false
+    const refreshEgressSnapshot = () => {
+      const baseUrl = client.url
+      if (!baseUrl) return
+      if (refreshingEgress) {
+        egressRefreshQueued = true
+        return
+      }
+      refreshingEgress = true
+      void refreshEgressClient({ baseUrl, headers: client.headers })
+        .catch(() => undefined)
+        .finally(() => {
+          refreshingEgress = false
+          if (egressRefreshQueued) {
+            egressRefreshQueued = false
+            refreshEgressSnapshot()
+          }
+        })
+    }
+
     // A managed service reconnect can replace the port and password, so refresh
     // against the endpoint that is current now instead of the one first seen.
     createEffect(
@@ -275,9 +304,15 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
           setStore("data", "egressState", state)
           setStore("data", "settings", "egress", state.mode)
         }
+        refreshEgressSnapshot()
       }),
     )
-    onCleanup(client.event.on("server.connected", () => void refresh()))
+    onCleanup(
+      client.event.on("server.connected", () => {
+        void refresh()
+        refreshEgressSnapshot()
+      }),
+    )
 
     return {
       data: () => store.data,
