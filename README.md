@@ -38,6 +38,7 @@ LarpCode comes in two shapes. Choose one:
 | 🪟 Windows           |     ✅      | ✅  | `LarpCode-Setup.exe`, or the PowerShell CLI installer   |
 | 🐧 Linux x64 / ARM64 |      —      | ✅  | One-line `install-cli.sh` (picks your architecture)     |
 | 🏹 Arch Linux / ARM  |      —      | ✅  | `install-cli.sh`, or a native pacman package (PKGBUILD) |
+| 🐳 Docker            |      —      | ✅  | Dockerfile in `packaging/docker`                        |
 
 - **Desktop app (Windows, recommended)**: the full graphical app plus the
   `larpcode` terminal command.
@@ -104,6 +105,38 @@ Install a specific CLI version on Linux:
 ```bash
 curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh -s -- --version 1.1.0
 ```
+
+### 🐳 Docker (Linux x64 / ARM64)
+
+Build the CLI image from the [Dockerfile](./packaging/docker/Dockerfile) in
+this repository:
+
+```bash
+docker build -t larpcode packaging/docker
+```
+
+Run the TUI on a project folder, keeping sessions, settings, and providers in
+a named volume:
+
+```bash
+docker run -it --rm \
+  -v "$PWD:/workspace" \
+  -v larpcode-data:/root/.local/share/opencode \
+  larpcode
+```
+
+The image is based on `debian:bookworm-slim`, installs `curl`,
+`ca-certificates`, and `git`, and uses the same `install-cli.sh` release
+installer as the Linux CLI. The `larpcode` command is the image entrypoint, so
+arguments pass straight through (for example
+`docker run --rm larpcode --version`). Rebuild with
+`docker build --no-cache -t larpcode packaging/docker` to pick up a new latest
+release.
+
+> [!TIP]
+> Add `-v larpcode-config:/root/.config/opencode` to keep global configuration
+> between runs, or `--build-arg LARPCODE_VERSION=1.1.0` to pin a specific
+> release.
 
 ### 💻 CLI only (Windows)
 
