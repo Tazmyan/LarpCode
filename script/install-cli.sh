@@ -1,5 +1,5 @@
 #!/bin/sh
-# LarpCode CLI installer for Linux (including Arch Linux).
+# LarpCode CLI installer for Linux (including Arch Linux) and macOS.
 #
 # Install or update only the command-line interface (no desktop app):
 #   curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh
@@ -80,23 +80,36 @@ if [ "$uninstall" -eq 1 ]; then
 fi
 
 case "$(uname -s)" in
-  Linux) ;;
+  Linux)
+    profile="~/.profile"
+    case "$(uname -m)" in
+      x86_64|amd64) platform="linux-x64" ;;
+      aarch64|arm64) platform="linux-arm64" ;;
+      *)
+        echo "Unsupported Linux architecture: $(uname -m). LarpCode CLI supports x86_64 and aarch64." >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  Darwin)
+    # zsh, the macOS default shell, does not read ~/.profile.
+    profile="~/.zprofile"
+    case "$(uname -m)" in
+      x86_64) platform="darwin-x64" ;;
+      arm64) platform="darwin-arm64" ;;
+      *)
+        echo "Unsupported macOS architecture: $(uname -m). LarpCode CLI supports x86_64 and arm64." >&2
+        exit 1
+        ;;
+    esac
+    ;;
   *)
-    echo "This installer is for Linux. On Windows use install-cli.ps1 instead." >&2
+    echo "This installer is for Linux and macOS. On Windows use install-cli.ps1 instead." >&2
     exit 1
     ;;
 esac
 
-case "$(uname -m)" in
-  x86_64|amd64) platform="linux-x64" ;;
-  aarch64|arm64) platform="linux-arm64" ;;
-  *)
-    echo "Unsupported Linux architecture: $(uname -m). LarpCode CLI supports x86_64 and aarch64." >&2
-    exit 1
-    ;;
-esac
-
-# The published binary is a glibc build. On musl systems (Alpine) it will not
+# The published Linux binary is a glibc build. On musl systems (Alpine) it will not
 # start, so say so up front instead of installing a broken command.
 if [ -e /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; then
   echo "This build needs glibc; musl-based systems are not supported yet." >&2
@@ -127,7 +140,7 @@ download() {
 
 # Stage next to the target and rename into place at the end. The compiled
 # CLI is large, so avoid extra copies through a possibly small tmpfs /tmp.
-# Renaming over a running executable is fine on Linux.
+# Renaming over a running executable is fine on Linux and macOS.
 mkdir -p "$install_dir"
 staged="$install_dir/.larpcode.new.$$"
 manifest=""
@@ -199,7 +212,7 @@ case ":$PATH:" in
   *":$install_dir:"*) ;;
   *)
     echo "$install_dir is not on your PATH yet. Add it, for example:"
-    echo "  echo 'export PATH=\"$install_dir:\$PATH\"' >> ~/.profile"
+    echo "  echo 'export PATH=\"$install_dir:\$PATH\"' >> $profile"
     echo "Then open a new terminal."
     echo ""
     ;;

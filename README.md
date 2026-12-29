@@ -5,11 +5,11 @@
 # LarpCode
 
 **Unlimited free AI coding, on your own machine.**
-Desktop app for Windows. CLI for Windows and Linux, including native Arch Linux.
+Desktop app for Windows. CLI for Windows, macOS, and Linux, including native Arch Linux.
 
 [![Latest release](https://img.shields.io/github/v/release/Tazmyan/LarpCode?style=flat-square&color=0078D4&label=release)](https://github.com/Tazmyan/LarpCode/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2EA44F?style=flat-square)](./LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-1F2328?style=flat-square)](#-download)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-1F2328?style=flat-square)](#-download)
 [![Arch Linux](https://img.shields.io/badge/Arch%20Linux-native%20package-1793D1?style=flat-square&logo=archlinux&logoColor=white)](#-cli-only-linux-including-arch)
 [![Discord](https://img.shields.io/badge/Discord-join%20the%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/CXXxz68BR5)
 [![GitHub stars](https://img.shields.io/github/stars/Tazmyan/LarpCode?style=flat-square&color=F5A623)](https://github.com/Tazmyan/LarpCode/stargazers)
@@ -36,13 +36,14 @@ LarpCode comes in two shapes. Choose one:
 | Platform             | Desktop app | CLI | How to install                                          |
 | -------------------- | :---------: | :-: | ------------------------------------------------------- |
 | 🪟 Windows           |     ✅      | ✅  | `LarpCode-Setup.exe`, or the PowerShell CLI installer   |
+| 🍎 macOS             |      —      | ✅  | One-line `install-cli.sh` (Apple Silicon and Intel)     |
 | 🐧 Linux x64 / ARM64 |      —      | ✅  | One-line `install-cli.sh` (picks your architecture)     |
 | 🏹 Arch Linux / ARM  |      —      | ✅  | `install-cli.sh`, or a native pacman package (PKGBUILD) |
 
 - **Desktop app (Windows, recommended)**: the full graphical app plus the
   `larpcode` terminal command.
-- **CLI only (Windows and Linux)**: the terminal UI and `larpcode` command,
-  without the desktop app.
+- **CLI only (Windows, macOS, and Linux)**: the terminal UI and `larpcode`
+  command, without the desktop app.
 
 Both use the same LarpCode sessions, settings, and providers.
 
@@ -105,6 +106,20 @@ Install a specific CLI version on Linux:
 curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh -s -- --version 1.1.0
 ```
 
+### 🍎 CLI only (macOS)
+
+Run the same one-liner as on Linux:
+
+```bash
+curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh
+```
+
+The script picks `larpcode-darwin-arm64` (Apple Silicon) or
+`larpcode-darwin-x64` (Intel), verifies its SHA-256 checksum against
+`cli.json`, and installs it to `~/.local/bin/larpcode`. Make sure
+`~/.local/bin` is on your `PATH`. `--version` works as on Linux. The desktop
+app remains Windows-only.
+
 ### 💻 CLI only (Windows)
 
 Open PowerShell and run:
@@ -150,7 +165,8 @@ $install = irm https://github.com/Tazmyan/LarpCode/releases/latest/download/inst
   inside the app. Your sessions and settings are kept.
 - **CLI only** — `larpcode upgrade` checks the same release feed, downloads the
   matching binary for your platform (`larpcode.exe` on Windows,
-  `larpcode-linux-x64` / `larpcode-linux-arm64` on Linux), verifies its
+  `larpcode-linux-x64` / `larpcode-linux-arm64` on Linux,
+  `larpcode-darwin-x64` / `larpcode-darwin-arm64` on macOS), verifies its
   checksum, and replaces the CLI.
   Open a new terminal afterward. A CLI installed from the Arch package is
   updated with pacman instead.
@@ -361,7 +377,7 @@ included.
   CLI** Start Menu shortcut runs the same thing.
 - CLI-only install: the executable is
   `%LOCALAPPDATA%\Programs\LarpCode CLI\bin\larpcode.exe` on Windows,
-  `~/.local/bin/larpcode` on Linux, and `/usr/bin/larpcode` for the Arch
+  `~/.local/bin/larpcode` on Linux and macOS, and `/usr/bin/larpcode` for the Arch
   package.
 
 The desktop app, the Start Menu shortcut, and the CLI-only install share
@@ -510,7 +526,7 @@ Third-party components and service notices are listed in
 
 <div align="center">
 
-**LarpCode** · Windows desktop 🪟 · Linux & Arch CLI 🐧🏹 · MIT licensed
+**LarpCode** · Windows desktop 🪟 · macOS, Linux & Arch CLI 🍎🐧🏹 · MIT licensed
 
 [📥 Download](#-download) · [💬 Discord](https://discord.gg/CXXxz68BR5) · [🐛 Issues](https://github.com/Tazmyan/LarpCode/issues)
 
