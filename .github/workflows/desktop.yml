@@ -50,13 +50,12 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: desktop-${{ github.ref }}-${{ matrix.label }}
-  cancel-in-progress: true
-
 jobs:
   desktop:
     name: Desktop (${{ matrix.label }})
+    concurrency:
+      group: desktop-${{ github.ref }}-${{ matrix.label }}
+      cancel-in-progress: true
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -66,22 +65,22 @@ jobs:
             runner: ubuntu-latest
             target: linux-x64
             baseline: --baseline
-            output: dist/desktop/*.AppImage dist/desktop/*.deb dist/desktop/*.rpm
+            output: dist/desktop/*
           - label: linux-arm64
             runner: ubuntu-24.04-arm
             target: linux-arm64
             baseline: ""
-            output: dist/desktop/*.AppImage dist/desktop/*.deb dist/desktop/*.rpm
+            output: dist/desktop/*
           - label: darwin-arm64
             runner: macos-15
             target: darwin-arm64
             baseline: ""
-            output: dist/desktop/*.app.tar
+            output: dist/desktop/*
           - label: darwin-x64
             runner: macos-15-intel
             target: darwin-x64
             baseline: --baseline
-            output: dist/desktop/*.app.tar
+            output: dist/desktop/*
     timeout-minutes: 90
     env:
       OPENCODE_CHANNEL: prod
@@ -107,8 +106,25 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Fetch Electron runtime
-        run: bun run script/fetch-electron.ts
+      - name: Install Linux packaging dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm squashfs-tools xz-utils zstd
+
+      - name: Select Xcode 26
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          xcode="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$xcode" ]; then
+            echo "Xcode 26 is required to compile the macOS 26 app icon (actool)" >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+          xcrun actool --version
 
       - name: Fetch installer dependencies (Tor, curl-impersonate, wireproxy, wgcf, usque)
         env:

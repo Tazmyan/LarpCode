@@ -7,6 +7,7 @@ import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import type { Configuration } from "electron-builder"
 import { getConfig } from "./electron-builder.config"
+import { macBundledBinaries } from "./script/bundled-deps"
 import { CLI_BINARIES, nodePtyPackage } from "./script/utils"
 import { verifyPreviewBinding } from "./script/preview-binding"
 
@@ -137,7 +138,7 @@ test("the production Icon Composer package references its bundled artwork", asyn
 })
 
 test("shared packaging defaults", async () => {
-  const config = load("dev")
+  const config = load("dev", "windows-arm64")
   // Packaging runs in secretless build jobs; the release workflow signs and notarizes afterwards.
   expect(config.mac?.sign).toBeUndefined()
   expect(config.mac?.notarize).toBeUndefined()
@@ -150,7 +151,26 @@ test("shared packaging defaults", async () => {
   expect(config.files).toContain("!resources/opencode-cli*")
   expect(config.extraResources).toEqual([
     { from: "resources/", to: "", filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"] },
+    { from: "resources/icons", to: "icons" },
   ])
+})
+
+test("bundled egress dependencies follow the requested target", () => {
+  const cliResources = {
+    from: "resources/",
+    to: "",
+    filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"],
+  }
+  const icons = { from: "resources/icons", to: "icons" }
+  const deps = { from: "../../installer/deps", to: "deps", filter: ["warp/**", "tor/**", "impersonate/**"] }
+
+  for (const target of ["linux-x64", "darwin-arm64", "windows-x64"]) {
+    expect(load("dev", target).extraResources).toEqual([cliResources, icons, deps])
+  }
+  expect(load("dev", "windows-arm64").extraResources).toEqual([cliResources, icons])
+  expect(load("dev", "darwin-arm64").mac?.binaries).toEqual(
+    macBundledBinaries(path.join(import.meta.dirname, "../../installer/deps"), "darwin-arm64"),
+  )
 })
 
 test("trims external dependencies without excluding runtime files", () => {

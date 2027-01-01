@@ -59,6 +59,16 @@ export async function prepareBundledDeps(resources: string, target: InstallerDep
   if (target === "windows-x64") return
 
   await markBundledDepsExecutable(root, target)
+
+  // Unsigned desktop builds still need valid signatures for helper binaries
+  // to launch on Apple Silicon; a real signing identity re-signs them later.
+  if (target.startsWith("darwin-") && process.platform === "darwin") {
+    const { spawnSync } = await import("node:child_process")
+    for (const file of installerDepsExecutables(target)) {
+      const result = spawnSync("codesign", ["--force", "--sign", "-", path.join(root, file)], { stdio: "inherit" })
+      if (result.status !== 0) throw new Error(`Failed to ad-hoc sign bundled dependency ${file}`)
+    }
+  }
 }
 
 export async function markBundledDepsExecutable(root: string, target: InstallerDepsTarget) {

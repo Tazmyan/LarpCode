@@ -41,9 +41,9 @@ conflicts=('larpcode' 'larpcode-bin' 'larpcode-cli-bin')
 # splitting debug symbols can corrupt that payload.
 options=('!strip' '!debug')
 # Pinned optional-dependency bundles, same versions the Windows installer
-# bundles (script/fetch-installer-deps.ts). Tor hashes match the signed
-# sha256sums of the Tor Browser 16.0.3 release.
-_torver=16.0.3
+# bundles (script/fetch-installer-deps.ts). Tor hashes match the pinned
+# Tor Expert Bundle release in packages/util/src/larpcode-egress-manifest.ts.
+_torver=16.0.1
 _curlver=2.3.2
 source_x86_64=(
   "https://archive.torproject.org/tor-package-archive/torbrowser/$_torver/tor-expert-bundle-linux-x86_64-$_torver.tar.gz"
@@ -54,11 +54,11 @@ source_aarch64=(
   "https://github.com/lexiforest/curl-impersonate/releases/download/v$_curlver/curl-impersonate-v$_curlver.aarch64-linux-gnu.tar.gz"
 )
 sha256sums_x86_64=(
-  'a3fae0d3c263b81ba09e3446bd2af92bc9f8f6edf5bd8f16ab666c6140dc29f7'
+  '7039cb16060ab22e669852e55774d894b55f25ea8bd0ab7194d3478429a58725'
   'bc9bd2522fe1850dd54c0fff189c8dd606df3f222ab2a905f2dd255123c3f495'
 )
 sha256sums_aarch64=(
-  '4252a9635fa7c9ab65bb26568364f76adaf0b7f23a1e60448c2d855afdd3f57b'
+  '67040520d44c87ccaaf5aa7df0dc1ff122eb938dbb600ae7722e8b6b75282a4b'
   '35a351db883f5ce82945bd8280c727b08e27aa48594d4eb9e091d8c80e936d52'
 )
 

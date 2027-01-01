@@ -1,4 +1,5 @@
 import { app } from "electron"
+import { join, resolve } from "node:path"
 import type { Endpoint } from "@opencode/client/service"
 import { Context, Effect, FileSystem, Layer, Option, Path, Schema } from "effect"
 import { SidecarChanged } from "../../shared/ipc-rpc/events"
@@ -9,6 +10,7 @@ import { endsApp } from "../lifecycle/machine"
 import { Shutdown } from "../lifecycle/shutdown"
 import { getRendererWindows } from "../windows"
 import { BackgroundServiceMachine } from "./background-service-machine"
+import { bundledDepsEnv } from "./bundled-deps-env"
 import { cleanStages } from "./cli-stages"
 import { keptStages, serviceVersion, shouldRetryEnsure } from "./cli-version"
 import { DesktopCli } from "./desktop-cli"
@@ -27,6 +29,23 @@ export interface Interface {
 }
 
 export class Service extends Context.Service<Service, Interface>()("opencode/desktop/BackgroundService") {}
+
+// Where the bundled network helpers live in each distribution layout:
+// electron-builder extraResources under resources/deps, the Windows installer
+// next to desktop-pkg (app.getAppPath()/..), and the dev repo checkout.
+function bundledDependencyRoots(): string[] {
+  const roots: string[] = []
+  if (typeof process.resourcesPath === "string" && process.resourcesPath) {
+    roots.push(join(process.resourcesPath, "deps"))
+  }
+  const appPath = app.getAppPath()
+  roots.push(
+    join(appPath, "resources", "deps"),
+    join(appPath, "..", "deps"),
+    resolve(appPath, "..", "..", "installer", "deps"),
+  )
+  return roots
+}
 
 export const layer = Layer.effect(
   Service,
@@ -143,7 +162,12 @@ const prepare = Effect.fn("BackgroundService.prepare")(function* (mode: Backgrou
   const client = yield* Effect.promise(() => import("@opencode/client/service"))
 
   const file = serviceFile(path, reuse)
-  const env = yield* ServiceOptions.env(file ?? client.fallback())
+  const saved = yield* ServiceOptions.env(file ?? client.fallback())
+  const bundled = bundledDepsEnv(bundledDependencyRoots())
+  // Bundled paths are defaults; an explicitly saved service environment wins,
+  // including an empty LARPCODE_CURL_IMPERSONATE that disables impersonation.
+  const merged = { ...bundled, ...saved }
+  const env = Object.keys(merged).length === 0 ? undefined : merged
 
   return { cli, client, file, isolated, version, env }
 })

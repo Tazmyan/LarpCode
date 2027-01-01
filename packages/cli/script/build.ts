@@ -272,7 +272,10 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
     process.exit(1)
   }
   verifySimulationGraph(simulationInputs)
-  await NativeArch.verify(path.join(outdir, name, "bin", item.os === "win32" ? `${binary}.exe` : binary), item.arch)
+  const executable = path.join(outdir, name, "bin", item.os === "win32" ? `${binary}.exe` : binary)
+  await NativeArch.verify(executable, item.arch)
+  // Unsigned release artifacts still need a valid code signature to start on Apple Silicon.
+  if (item.os === "darwin" && process.platform === "darwin") await $`codesign --force --sign - ${executable}`
 
   await Bun.write(
     path.join(outdir, name, "package.json"),
@@ -341,6 +344,9 @@ async function stageImpersonateDeps(item: (typeof allTargets)[number], targetDir
   await cp(sourceBinary, path.join(destination, binaryName))
   await cp(sourceLicense, path.join(destination, "LICENSE"))
   if (item.os !== "win32") await chmod(path.join(destination, binaryName), 0o755)
+  if (item.os === "darwin" && process.platform === "darwin") {
+    await $`codesign --force --sign - ${path.join(destination, binaryName)}`
+  }
 }
 
 async function compileExecutable(item: (typeof allTargets)[number]) {

@@ -7,6 +7,7 @@ import { Arch, type Configuration } from "electron-builder"
 import { NativeArch } from "../../script/native-arch"
 import { DESKTOP_NATIVE_ENGLISH } from "@opencode/app/i18n/desktop-native"
 import { CLI_BINARIES, getCurrentCli, nodePtyPackage } from "./script/utils"
+import { bundledDepsFilter, bundledDepsTarget, macBundledBinaries, prepareBundledDeps } from "./script/bundled-deps"
 import { previewBinding, verifyPreviewBinding } from "./script/preview-binding"
 import { setMachOUuid } from "./script/macho-uuid"
 
@@ -92,6 +93,8 @@ function linuxExecutableName(appId: string): string {
 
 const getBase = (appId: string): Configuration => {
   const target = getCurrentCli()
+  const depsTarget = bundledDepsTarget(target)
+  const macBinaries = macBundledBinaries(path.join(packageDir, "../../installer/deps"), depsTarget)
   const binding = previewBinding(target.os, target.cpu)
   const desktopName = `${appId}.desktop`
 
@@ -149,6 +152,21 @@ const getBase = (appId: string): Configuration => {
         from: "resources/icons",
         to: "icons",
       },
+      // Bundle the same target-specific installer deps the Windows installer
+      // places next to the executable (wireproxy/wgcf, Tor, and
+      // curl-impersonate). Stage them with
+      // `bun run script/fetch-installer-deps.ts --target=<target>`; if absent,
+      // runtime auto-install covers the missing pinned binaries. Windows arm64
+      // has no wireproxy release and also relies on runtime auto-install.
+      ...(depsTarget
+        ? [
+            {
+              from: "../../installer/deps",
+              to: "deps",
+              filter: bundledDepsFilter(),
+            },
+          ]
+        : []),
     ],
     // Electron stores cookies in plain text by default. The browser pane keeps sign-ins, so encrypt them with the OS
     // key store (Keychain, DPAPI, libsecret or kwallet). This is one-way: turning it off again loses every cookie.
@@ -185,6 +203,8 @@ const getBase = (appId: string): Configuration => {
       const version = path.join(path.dirname(cli), "opencode-cli.version")
 
       if ((await stat(version)).size === 0) throw new Error(`Bundled CLI version must be a non-empty file: ${version}`)
+
+      await prepareBundledDeps(resources, depsTarget)
 
       // With an Icon Composer mac.icon, electron-builder bundles the ICNS that actool generates as the pre-macOS 26
       // fallback. That one tops out at 256px and draws a light ring around the squircle, so ship ours instead.
@@ -227,6 +247,10 @@ const getBase = (appId: string): Configuration => {
     mac: {
       category: "public.app-category.developer-tools",
       icon: `resources/icons/icon.icns`,
+      // electron-builder signs every binary it discovers in the bundle. When
+      // the macOS helpers were staged, list them explicitly so they are always
+      // signed before notarization (enabled by the APPLE_* environment).
+      binaries: macBinaries,
       extendInfo: {
         NSMicrophoneUsageDescription: DESKTOP_NATIVE_ENGLISH["desktop.microphoneUsage"],
         // Sites in the browser pane may ask for the camera; without this key macOS ends the app when it asks.

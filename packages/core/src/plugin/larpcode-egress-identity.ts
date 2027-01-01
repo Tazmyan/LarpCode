@@ -255,6 +255,38 @@ async function isLimitResponse(response: Response): Promise<boolean> {
   }
 }
 
+async function readBodyBytesCapped(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return undefined
+      }
+      chunks.push(value)
+    }
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return merged
+  } catch {
+    return undefined
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 export const Plugin = define({
   id: "larpcode.egress.identity",
   effect: Effect.fn("LarpcodeEgressIdentityPlugin")(function* (ctx) {
@@ -570,32 +602,10 @@ export const Plugin = define({
               if (!Number.isFinite(declared) || declared <= MAX_REWRITE_BODY_BYTES) {
                 const reader = event.request.clone().body?.getReader()
                 if (reader) {
-                  const chunks: Uint8Array[] = []
-                  let total = 0
-                  let over = false
-                  try {
-                    while (true) {
-                      const { done, value } = await reader.read()
-                      if (done) break
-                      if (!value) continue
-                      total += value.byteLength
-                      if (total > MAX_REWRITE_BODY_BYTES) {
-                        over = true
-                        await reader.cancel().catch(() => {})
-                        break
-                      }
-                      chunks.push(value)
-                    }
-                  } finally {
-                    reader.releaseLock()
-                  }
-                  if (!over) {
-                    const merged = new Uint8Array(total)
-                    let offset = 0
-                    for (const chunk of chunks) {
-                      merged.set(chunk, offset)
-                      offset += chunk.byteLength
-                    }
+                  const merged = yield* Effect.promise(() =>
+                    readBodyBytesCapped(reader, MAX_REWRITE_BODY_BYTES),
+                  )
+                  if (merged) {
                     rawBytes = merged
                     if (canDecodeBody) {
                       rawText = isGzip
