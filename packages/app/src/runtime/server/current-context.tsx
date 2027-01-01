@@ -1,3 +1,4 @@
+import { useContext } from "solid-js"
 import { createSimpleContext } from "@opencode/ui/context"
 import { ServerConnection } from "./registry"
 import type { ServerHealth } from "./health-machine"
@@ -28,6 +29,9 @@ export const serverContext = createSimpleContext({
 })
 
 export const useServer = serverContext.use
+
+/** The ambient server context when there is one, undefined otherwise: app-level dialogs pick their own server. */
+export const tryUseServer = () => useContext(serverContext.context)
 
 export const useData = () => {
   const server = useServer()

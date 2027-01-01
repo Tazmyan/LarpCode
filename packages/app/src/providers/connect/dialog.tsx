@@ -28,6 +28,8 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { ExternalLink } from "@/runtime/platform/external-link"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useServerSDK } from "@/runtime/server/client"
+import { ServerProvider, tryUseServer } from "@/runtime/server/current"
+import { useServers } from "@/runtime/server/registry"
 import { useIntegrations } from "@/providers/catalog/integrations"
 import { listedUnder, popularProviders } from "@/providers/catalog/order"
 import { ProviderModelIcon } from "@/providers/models/provider-group"
@@ -70,7 +72,7 @@ type ProviderDialogController = ReturnType<typeof createProviderDialogController
 // What a step without a sign-in reads, so the sign-in views never branch on a missing one.
 const NO_CONNECT = selectProviderConnectView({ status: "disposed" })
 
-export const DialogConnectProvider: Component<{
+type DialogConnectProviderProps = {
   directory?: string
   /** Connects at the server's default Location instead of the current route's directory. */
   defaultLocation?: boolean
@@ -82,7 +84,32 @@ export const DialogConnectProvider: Component<{
   selection?: ModelSelection
   onDone?: () => void
   onConnected?: (provider: string) => void
-}> = (props) => {
+}
+
+// Dialogs opened from app-level components (such as desktop credential import) have no route-level ServerProvider.
+// Bind them to the current server here so the dialog body can use the server contexts it expects.
+export const DialogConnectProvider: Component<DialogConnectProviderProps> = (props) => {
+  const server = tryUseServer()
+
+  return server ? <DialogConnectProviderContent {...props} /> : <DialogConnectProviderScoped {...props} />
+}
+
+function DialogConnectProviderScoped(props: DialogConnectProviderProps) {
+  const servers = useServers()
+  const conn = createMemo(() => servers.list.find(servers.current) ?? servers.list[0])
+
+  return (
+    <Show when={conn()} keyed>
+      {(conn) => (
+        <ServerProvider conn={conn}>
+          <DialogConnectProviderContent {...props} />
+        </ServerProvider>
+      )}
+    </Show>
+  )
+}
+
+const DialogConnectProviderContent: Component<DialogConnectProviderProps> = (props) => {
   const fallback = useProviderConnectController()
   const external = props.controller ?? fallback
   const language = useLanguage()
