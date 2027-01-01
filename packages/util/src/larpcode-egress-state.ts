@@ -10,7 +10,7 @@ import { dirname, join } from "node:path"
 import { roots } from "#global-roots"
 import { canonicalEgressIdentity } from "./larpcode-egress-identity.js"
 
-export type EgressMode = "direct" | "warp" | "tor" | "hybrid"
+export type EgressMode = "direct" | "warp" | "tor" | "vpn" | "hybrid"
 export type EgressPhase = "off" | "starting" | "ready" | "active" | "rotating" | "failed" | "stopping"
 export type RouteReason =
   | "selected"
@@ -37,6 +37,13 @@ export type TorEndpoint = {
   readonly httpUrl: string
   readonly httpPort?: number
   readonly controlPort?: number
+  readonly exitIp?: string
+}
+
+export type VpnEndpoint = {
+  readonly httpUrl: string
+  readonly socksUrl?: string
+  readonly provider?: string
   readonly exitIp?: string
 }
 
@@ -127,6 +134,7 @@ export type EgressSnapshot = {
   readonly installing?: Installing
   readonly warp?: WarpEndpoint
   readonly tor?: TorEndpoint
+  readonly vpn?: VpnEndpoint
 }
 
 export type PublicEgressState = {
@@ -167,9 +175,11 @@ export class EgressNotReadyError extends Error {
         ? "WARP"
         : snapshot.mode === "tor"
           ? "Tor"
-          : snapshot.mode === "hybrid"
-            ? "Hybrid (WARP/Tor)"
-            : "Egress"
+          : snapshot.mode === "vpn"
+            ? "VPN"
+            : snapshot.mode === "hybrid"
+              ? "Hybrid (WARP/Tor/VPN)"
+              : "Egress"
     const parts: string[] = []
     if (snapshot.step) parts.push(snapshot.step)
     if (snapshot.error && snapshot.error !== snapshot.step) parts.push(snapshot.error)
@@ -285,7 +295,7 @@ export function markEgressRequest(
   if (route === "direct") return snapshot
   if (snapshot.mode !== route && snapshot.mode !== "hybrid") return snapshot
   if (snapshot.phase !== "ready" && snapshot.phase !== "active") return snapshot
-  if (route === "warp" || route === "tor") {
+  if (route === "warp" || route === "tor" || route === "vpn") {
     recordTunnelOutcome(route, host, {
       ...(detail.status !== undefined ? { status: detail.status } : {}),
       ...(detail.durationMs !== undefined ? { durationMs: detail.durationMs } : {}),
@@ -685,7 +695,7 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-export type TunnelKind = "warp" | "tor"
+export type TunnelKind = "warp" | "tor" | "vpn"
 
 type TunnelMetrics = {
   ewmaLatencyMs?: number
@@ -695,7 +705,7 @@ type TunnelMetrics = {
 
 const HYBRID_BLOCK_MS = 60_000
 const HYBRID_FAILURE_COOLDOWN_MS = 30_000
-const HYBRID_DEFAULT_LATENCY: Record<TunnelKind, number> = { warp: 200, tor: 800 }
+const HYBRID_DEFAULT_LATENCY: Record<TunnelKind, number> = { vpn: 150, warp: 200, tor: 800 }
 const HYBRID_SWITCH_HYSTERESIS_MS = 100
 const tunnelMetrics = new Map<string, TunnelMetrics>()
 
@@ -736,25 +746,36 @@ export function recordTunnelOutcome(
 
 export function selectHybridTunnel(
   host: string,
-  available: { readonly warp: boolean; readonly tor: boolean },
+  available: { readonly warp: boolean; readonly tor: boolean; readonly vpn?: boolean },
   now: number = Date.now(),
 ): TunnelKind {
-  if (available.warp && !available.tor) return "warp"
-  if (available.tor && !available.warp) return "tor"
-  if (!available.warp && !available.tor) return "warp"
+  const candidates: TunnelKind[] = []
+  if (available.vpn) candidates.push("vpn")
+  if (available.warp) candidates.push("warp")
+  if (available.tor) candidates.push("tor")
+  if (candidates.length === 0) return "warp"
+  if (candidates.length === 1) return candidates[0]!
 
-  const warpM = tunnelMetrics.get(metricKey("warp", host))
-  const torM = tunnelMetrics.get(metricKey("tor", host))
-  const warpBlocked = (warpM?.blockedUntil ?? 0) > now
-  const torBlocked = (torM?.blockedUntil ?? 0) > now
-
-  if (warpBlocked && !torBlocked) return "tor"
-  if (torBlocked && !warpBlocked) return "warp"
-  if (warpBlocked && torBlocked) {
-    return (warpM?.blockedUntil ?? 0) <= (torM?.blockedUntil ?? 0) ? "warp" : "tor"
+  const unblocked = candidates.filter((c) => (tunnelMetrics.get(metricKey(c, host))?.blockedUntil ?? 0) <= now)
+  const pool = unblocked.length > 0 ? unblocked : candidates
+  if (unblocked.length === 0) {
+    return pool.reduce((best, cur) =>
+      (tunnelMetrics.get(metricKey(cur, host))?.blockedUntil ?? 0) <
+      (tunnelMetrics.get(metricKey(best, host))?.blockedUntil ?? 0)
+        ? cur
+        : best,
+    )
   }
 
-  const warpLat = warpM?.ewmaLatencyMs ?? HYBRID_DEFAULT_LATENCY.warp
-  const torLat = torM?.ewmaLatencyMs ?? HYBRID_DEFAULT_LATENCY.tor
-  return torLat + HYBRID_SWITCH_HYSTERESIS_MS < warpLat ? "tor" : "warp"
+  let best = pool[0]!
+  let bestLat = tunnelMetrics.get(metricKey(best, host))?.ewmaLatencyMs ?? HYBRID_DEFAULT_LATENCY[best]
+  for (let i = 1; i < pool.length; i++) {
+    const c = pool[i]!
+    const lat = tunnelMetrics.get(metricKey(c, host))?.ewmaLatencyMs ?? HYBRID_DEFAULT_LATENCY[c]
+    if (lat + HYBRID_SWITCH_HYSTERESIS_MS < bestLat) {
+      best = c
+      bestLat = lat
+    }
+  }
+  return best
 }

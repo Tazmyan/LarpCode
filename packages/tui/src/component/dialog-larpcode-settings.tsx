@@ -41,13 +41,21 @@ const sourceNote = (source: LarpcodeSettingSource | undefined) =>
   source === "env" ? " The environment overrides the saved value." : ""
 
 const egressName = (mode: LarpcodeEgress) =>
-  mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid (WARP/Tor)" : "Direct"
+  mode === "warp"
+    ? "Cloudflare WARP"
+    : mode === "tor"
+      ? "Tor"
+      : mode === "vpn"
+        ? "VPN"
+        : mode === "hybrid"
+          ? "Hybrid (WARP/Tor/VPN)"
+          : "Direct"
 
 const warpProtocolLabel = (protocol: LarpcodeWarpProtocol) =>
   protocol === "wireguard" ? "WireGuard" : "MASQUE"
 
 const rotationModeLabel = (mode: string | undefined) =>
-  mode === "warp" || mode === "tor" || mode === "hybrid" || mode === "direct"
+  mode === "warp" || mode === "tor" || mode === "vpn" || mode === "hybrid" || mode === "direct"
     ? egressName(mode)
     : (mode ?? "egress")
 
@@ -56,7 +64,11 @@ const egressScope = (mode: LarpcodeEgress) =>
     ? "No tunnel. Uses your normal connection."
     : mode === "warp"
       ? "All LarpCode requests use WARP. Other apps are not affected. Stops when LarpCode closes."
-      : "Only opencode.ai requests use Tor. Other LarpCode traffic is direct."
+      : mode === "vpn"
+        ? "All LarpCode requests use your configured VPN proxy (AirVPN, Mullvad, Proton, or custom)."
+        : mode === "hybrid"
+          ? "Adaptively routes across WARP, Tor, and VPN based on latency and pool health."
+          : "Only opencode.ai requests use Tor. Other LarpCode traffic is direct."
 
 const matchesModel = (profile: LarpcodeProfile, model: { providerID: string; modelID: string } | undefined) => {
   if (!model || profile.scope !== "model") return false
@@ -493,8 +505,10 @@ export function DialogLarpcodeSettings() {
             : current.settings.egress === "warp"
               ? "tor"
               : current.settings.egress === "tor"
-                ? "hybrid"
-                : "direct"
+                ? "vpn"
+                : current.settings.egress === "vpn"
+                  ? "hybrid"
+                  : "direct"
         try {
           await larpcode.update({ egress: next })
         } catch (error) {

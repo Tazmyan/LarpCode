@@ -581,4 +581,50 @@ describe("hybrid dual WARP/Tor routing", () => {
       reason: "not-ready",
     })
   })
+
+  test("routes through VPN when egress is vpn and fails closed when not ready", () => {
+    const vpnReady: EgressSnapshot = {
+      mode: "vpn",
+      phase: "ready",
+      vpn: { httpUrl: "http://127.0.0.1:18888", provider: "airvpn", label: "AirVPN" },
+    }
+    expect(decideRoute("vpn", "https://opencode.ai/zen/v1", vpnReady)).toMatchObject({
+      route: "vpn",
+      reason: "selected",
+    })
+    expect(decideRoute("vpn", "https://api.kilo.ai/v1/chat", vpnReady)).toMatchObject({
+      route: "vpn",
+      reason: "selected",
+    })
+    const vpnNotReady: EgressSnapshot = { mode: "vpn", phase: "starting" }
+    expect(decideRoute("vpn", "https://opencode.ai/zen/v1", vpnNotReady)).toMatchObject({
+      route: "vpn",
+      reason: "not-ready",
+    })
+  })
+
+  test("hybrid 3-tunnel mode prefers VPN when healthy and fails over to WARP or Tor on 429", () => {
+    const hybridAll: EgressSnapshot = {
+      ...hybridBoth,
+      vpn: { httpUrl: "http://127.0.0.1:18888", provider: "airvpn", label: "AirVPN" },
+    }
+    const now = Date.now()
+    expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true, vpn: true }, now)).toBe("vpn")
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1", hybridAll)).toMatchObject({
+      route: "vpn",
+      reason: "selected",
+    })
+    expect(decideRoute("hybrid", "https://api.kilo.ai/v1/chat", hybridAll)).toMatchObject({
+      route: "vpn",
+      reason: "selected",
+    })
+
+    // VPN hits 429 -> fails over to WARP
+    recordTunnelOutcome("vpn", "opencode.ai", { status: 429, durationMs: 100 }, now)
+    expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true, vpn: true }, now + 50)).toBe("warp")
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1", hybridAll)).toMatchObject({
+      route: "warp",
+      reason: "selected",
+    })
+  })
 })

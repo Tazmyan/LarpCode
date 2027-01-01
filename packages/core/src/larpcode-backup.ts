@@ -125,7 +125,14 @@ function pickSettings(raw: Record<string, unknown>): SettingsSnapshot {
     if (value >= 1 && value <= 10_000) out.autoRotateMaxPerHour = value
   }
   if (typeof raw.forceTor === "boolean") out.forceTor = raw.forceTor
-  if (raw.egress === "direct" || raw.egress === "warp" || raw.egress === "tor" || raw.egress === "hybrid") out.egress = raw.egress
+  if (
+    raw.egress === "direct" ||
+    raw.egress === "warp" ||
+    raw.egress === "tor" ||
+    raw.egress === "vpn" ||
+    raw.egress === "hybrid"
+  )
+    out.egress = raw.egress
   if (typeof raw.autoContinue === "boolean") out.autoContinue = raw.autoContinue
   // Legacy backups stored the same recovery toggle under resumeAfterRotation.
   if (raw.autoContinue === undefined && typeof raw.resumeAfterRotation === "boolean")

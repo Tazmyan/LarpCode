@@ -120,7 +120,11 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
   if (
     !record ||
     record.ok !== true ||
-    (record.mode !== "direct" && record.mode !== "warp" && record.mode !== "tor" && record.mode !== "hybrid")
+    (record.mode !== "direct" &&
+      record.mode !== "warp" &&
+      record.mode !== "tor" &&
+      record.mode !== "vpn" &&
+      record.mode !== "hybrid")
   ) {
     return failClosed("egress descriptor was malformed")
   }

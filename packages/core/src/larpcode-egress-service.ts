@@ -7,6 +7,7 @@
 import { randomBytes } from "node:crypto"
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { resolveVpnEndpoint } from "./larpcode-vpn"
 import {
   EgressNotReadyError,
   clientDescriptor,
@@ -577,7 +578,15 @@ function cancelledOperation(mode: EgressMode): EgressOperationResult {
 }
 
 function badge(mode: EgressMode): string {
-  return mode === "warp" ? "WARP" : mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid" : "Direct"
+  return mode === "warp"
+    ? "WARP"
+    : mode === "tor"
+      ? "Tor"
+      : mode === "vpn"
+        ? "VPN"
+        : mode === "hybrid"
+          ? "Hybrid"
+          : "Direct"
 }
 
 /** Snapshot fields that must survive mode switches, stops, and failures. */
@@ -966,17 +975,73 @@ async function applyModeLocked(
       return failedOperation("warp", "startup", errorMessage(error), carried)
     }
   }
+  if (mode === "vpn") {
+    const cfg = LarpcodeSettings.resolved()
+    setEgressSnapshot({
+      mode: "vpn",
+      phase: "starting",
+      step: "Connecting VPN",
+      error: undefined,
+      installing: undefined,
+      ...carried,
+    })
+    try {
+      const vpn = await resolveVpnEndpoint({
+        provider: cfg.vpnProvider,
+        proxyUrl: cfg.vpnProxyUrl,
+        oauthToken: cfg.vpnOauthToken,
+        wireguardConfig: cfg.vpnWireguardConfig,
+      })
+      if (isCancelled(token)) return cancelledOperation("vpn")
+      if (!vpn) {
+        return failedOperation(
+          "vpn",
+          "config",
+          "VPN is not configured. Set vpnProxyUrl (or LARPCODE_VPN_PROXY) and optionally vpnProvider / vpnOauthToken / vpnWireguardConfig.",
+          carried,
+        )
+      }
+      setEgressSnapshot({
+        mode: "vpn",
+        phase: "ready",
+        vpn,
+        verifiedAt: Date.now(),
+        step: undefined,
+        error: undefined,
+        retryable: undefined,
+        installing: undefined,
+        ...carried,
+      })
+      return { ok: true, state: getEgressState() }
+    } catch (error) {
+      if (isCancelled(token)) return cancelledOperation("vpn")
+      return failedOperation("vpn", "startup", errorMessage(error), carried)
+    }
+  }
   if (mode === "hybrid") {
-    const protocol = LarpcodeSettings.resolved().warpProtocol
+    const cfg = LarpcodeSettings.resolved()
+    const protocol = cfg.warpProtocol
     setEgressSnapshot({
       mode: "hybrid",
       phase: "starting",
-      step: "Starting Hybrid (WARP + Tor)",
+      step: "Starting Hybrid (WARP + Tor + VPN)",
       error: undefined,
       installing: undefined,
       ...carried,
     })
     const errors: string[] = []
+    let activeVpn: Awaited<ReturnType<typeof resolveVpnEndpoint>>
+    try {
+      activeVpn = await resolveVpnEndpoint({
+        provider: cfg.vpnProvider,
+        proxyUrl: cfg.vpnProxyUrl,
+        oauthToken: cfg.vpnOauthToken,
+        wireguardConfig: cfg.vpnWireguardConfig,
+      })
+    } catch (error) {
+      errors.push(`VPN: ${errorMessage(error)}`)
+    }
+    if (isCancelled(token)) return cancelledOperation("hybrid")
     try {
       const setup = protocol === "masque" ? operations.setupMasque : operations.setupWarp
       const warpRes = await setup({
@@ -1011,8 +1076,8 @@ async function applyModeLocked(
       errors.push(`Tor: ${errorMessage(error)}`)
     }
     if (isCancelled(token)) return cancelledOperation("hybrid")
-    if (!activeWarp && !activeTor) {
-      return failedOperation("hybrid", "startup", errors.join("; ") || "Both WARP and Tor failed to start", carried)
+    if (!activeWarp && !activeTor && !activeVpn) {
+      return failedOperation("hybrid", "startup", errors.join("; ") || "WARP, Tor, and VPN all failed to start", carried)
     }
     setEgressSnapshot({
       mode: "hybrid",
@@ -1029,6 +1094,7 @@ async function applyModeLocked(
             },
           }
         : {}),
+      ...(activeVpn ? { vpn: activeVpn } : {}),
       exitIp: activeWarp?.exitIp ?? activeTor?.exitIp,
       verifiedAt: Date.now(),
       step: undefined,

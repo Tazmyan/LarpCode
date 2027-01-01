@@ -2,7 +2,7 @@ import type { PublicEgressState } from "@opencode/util/larpcode-egress-state"
 
 export type LarpcodeEgressState = PublicEgressState
 
-const MODES = new Set(["direct", "warp", "tor", "hybrid"])
+const MODES = new Set(["direct", "warp", "tor", "vpn", "hybrid"])
 const PHASES = new Set(["off", "starting", "ready", "active", "rotating", "failed", "stopping"])
 
 function isMode(value: unknown): value is LarpcodeEgressState["mode"] {

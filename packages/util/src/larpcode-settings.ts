@@ -12,7 +12,8 @@ function file() {
   return path.join(roots("opencode").data, "larpcode-settings.json")
 }
 
-export type Egress = "direct" | "warp" | "tor" | "hybrid"
+export type Egress = "direct" | "warp" | "tor" | "vpn" | "hybrid"
+export type VpnProvider = "airvpn" | "mullvad" | "proton" | "custom"
 export type WarpProtocol = "wireguard" | "masque"
 export type Key = "autoRotate" | "autoReset" | "forceTor" | "egress" | "warpProtocol" | "goFallback"
 export type Source = "env" | "file" | "default"
@@ -41,6 +42,10 @@ export type Stored = {
   torBridges?: string[]
   warpUpstreamProxy?: string
   warpEndpoints?: string[]
+  vpnProxyUrl?: string
+  vpnProvider?: VpnProvider
+  vpnOauthToken?: string
+  vpnWireguardConfig?: string
   streamFirstByteTimeoutMs?: number
   streamIdleTimeoutMs?: number
   toolWaitTimeoutMs?: number
@@ -63,6 +68,10 @@ export type Resolved = {
   torBridges: string[]
   warpUpstreamProxy: string
   warpEndpoints: string[]
+  vpnProxyUrl: string
+  vpnProvider: VpnProvider
+  vpnOauthToken: string
+  vpnWireguardConfig: string
   streamFirstByteTimeoutMs: number
   streamIdleTimeoutMs: number
   toolWaitTimeoutMs: number
@@ -97,6 +106,10 @@ export const Defaults: Resolved = {
   torBridges: [],
   warpUpstreamProxy: "",
   warpEndpoints: [],
+  vpnProxyUrl: "",
+  vpnProvider: "airvpn",
+  vpnOauthToken: "",
+  vpnWireguardConfig: "",
   streamFirstByteTimeoutMs: 90_000,
   streamIdleTimeoutMs: 120_000,
   toolWaitTimeoutMs: 600_000,
@@ -245,7 +258,20 @@ function envNumber(name: string): number | undefined {
 }
 
 function isEgress(value: unknown): value is Egress {
-  return value === "direct" || value === "warp" || value === "tor" || value === "hybrid"
+  return value === "direct" || value === "warp" || value === "tor" || value === "vpn" || value === "hybrid"
+}
+
+function isVpnProvider(value: unknown): value is VpnProvider {
+  return value === "airvpn" || value === "mullvad" || value === "proton" || value === "custom"
+}
+
+function envVpnProvider(name: string): VpnProvider | undefined {
+  const value = process.env[name]?.trim().toLowerCase()
+  return isVpnProvider(value) ? value : undefined
+}
+
+function storedVpnProvider(value: unknown): VpnProvider | undefined {
+  return isVpnProvider(value) ? value : undefined
 }
 
 function envEgress(name: string): Egress | undefined {
@@ -374,6 +400,17 @@ export function resolved(): Resolved {
     warpUpstreamProxy:
       envWarpUpstreamProxy() ?? storedWarpUpstreamProxy(state.warpUpstreamProxy) ?? Defaults.warpUpstreamProxy,
     warpEndpoints: envWarpEndpoints() ?? storedWarpEndpoints(state.warpEndpoints) ?? Defaults.warpEndpoints,
+    vpnProxyUrl: (() => {
+      const env = envString("LARPCODE_VPN_PROXY")
+      if (env !== undefined && validWarpUpstreamProxy(env)) return env
+      return storedWarpUpstreamProxy(state.vpnProxyUrl) ?? Defaults.vpnProxyUrl
+    })(),
+    vpnProvider:
+      envVpnProvider("LARPCODE_VPN_PROVIDER") ?? storedVpnProvider(state.vpnProvider) ?? Defaults.vpnProvider,
+    vpnOauthToken:
+      envString("LARPCODE_VPN_OAUTH_TOKEN") ?? storedString(state.vpnOauthToken) ?? Defaults.vpnOauthToken,
+    vpnWireguardConfig:
+      envString("LARPCODE_VPN_CONFIG") ?? storedString(state.vpnWireguardConfig) ?? Defaults.vpnWireguardConfig,
     streamFirstByteTimeoutMs:
       envNumber("LARPCODE_STREAM_FIRST_BYTE_TIMEOUT_MS") ??
       storedNumber(state.streamFirstByteTimeoutMs) ??
@@ -435,6 +472,10 @@ export function set(patch: Patch): Resolved {
     torBridges: storedTorBridges(current.torBridges),
     warpUpstreamProxy: storedString(current.warpUpstreamProxy),
     warpEndpoints: storedWarpEndpoints(current.warpEndpoints),
+    vpnProxyUrl: storedString(current.vpnProxyUrl),
+    vpnProvider: storedVpnProvider(current.vpnProvider),
+    vpnOauthToken: storedString(current.vpnOauthToken),
+    vpnWireguardConfig: storedString(current.vpnWireguardConfig),
     streamFirstByteTimeoutMs: storedNumber(current.streamFirstByteTimeoutMs),
     streamIdleTimeoutMs: storedNumber(current.streamIdleTimeoutMs),
     toolWaitTimeoutMs: storedNumber(current.toolWaitTimeoutMs),
@@ -463,7 +504,7 @@ export function set(patch: Patch): Resolved {
     next.autoJbCatalogTtlHours = Math.floor(value)
   }
   if (patch.egress !== undefined) {
-    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, or tor")
+    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, tor, vpn, or hybrid")
     next.egress = patch.egress
     next.forceTor = patch.egress === "tor"
   } else if (patch.forceTor !== undefined) {
@@ -485,6 +526,22 @@ export function set(patch: Patch): Resolved {
     const normalized = normalizeWarpEndpoints(patch.warpEndpoints)
     if (normalized.errors.length > 0) throw new Error(`invalid warpEndpoints: ${normalized.errors[0]}`)
     next.warpEndpoints = normalized.endpoints
+  }
+  if (patch.vpnProxyUrl !== undefined) {
+    const value = String(patch.vpnProxyUrl).trim()
+    if (!validWarpUpstreamProxy(value))
+      throw new Error("vpnProxyUrl must be empty or an http(s), socks5, or socks5h proxy URL")
+    next.vpnProxyUrl = value
+  }
+  if (patch.vpnProvider !== undefined) {
+    if (!isVpnProvider(patch.vpnProvider)) throw new Error("vpnProvider must be airvpn, mullvad, proton, or custom")
+    next.vpnProvider = patch.vpnProvider
+  }
+  if (patch.vpnOauthToken !== undefined) {
+    next.vpnOauthToken = String(patch.vpnOauthToken).trim()
+  }
+  if (patch.vpnWireguardConfig !== undefined) {
+    next.vpnWireguardConfig = String(patch.vpnWireguardConfig).trim()
   }
   if (patch.autoRotateMaxPerHour !== undefined) {
     const value = Number(patch.autoRotateMaxPerHour)

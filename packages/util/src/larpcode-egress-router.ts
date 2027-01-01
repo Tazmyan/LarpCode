@@ -177,11 +177,17 @@ export function decideRoute(
 
   if (mode === "hybrid") {
     const ready = isSnapshotReady(snapshot, "hybrid")
+    const vpnReady = ready && Boolean(snapshot.vpn?.httpUrl)
     const warpReady = ready && Boolean(snapshot.warp?.httpUrl)
     const torReady = ready && Boolean(snapshot.tor?.httpUrl) && isOpencodeHost(host)
-    if (!warpReady && !torReady) return { route: "warp", reason: "not-ready", host, needsTunnel: true }
-    const chosen = selectHybridTunnel(host, { warp: warpReady, tor: torReady })
+    if (!vpnReady && !warpReady && !torReady) return { route: "warp", reason: "not-ready", host, needsTunnel: true }
+    const chosen = selectHybridTunnel(host, { warp: warpReady, tor: torReady, vpn: vpnReady })
     return { route: chosen, reason: "selected", host, needsTunnel: true }
+  }
+
+  if (mode === "vpn") {
+    if (!isSnapshotReady(snapshot, "vpn")) return { route: "vpn", reason: "not-ready", host, needsTunnel: true }
+    return { route: "vpn", reason: "selected", host, needsTunnel: true }
   }
 
   if (mode === "tor") {
@@ -209,7 +215,12 @@ export function selectTransport(
   return "bun-proxy"
 }
 
-function tunnelProxyUrl(route: "warp" | "tor", snapshot: EgressSnapshot): string {
+function tunnelProxyUrl(route: "warp" | "tor" | "vpn", snapshot: EgressSnapshot): string {
+  if (route === "vpn") {
+    const url = snapshot.vpn?.httpUrl
+    if (!url) throw new EgressNotReadyError(snapshot, "VPN proxy endpoint is missing")
+    return url
+  }
   if (route === "warp") {
     const url = snapshot.warp?.httpUrl
     if (!url) throw new EgressNotReadyError(snapshot, "WARP proxy endpoint is missing")
