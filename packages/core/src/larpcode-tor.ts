@@ -9,6 +9,7 @@ export * as LarpcodeTor from "./larpcode-tor.js"
 // 9150/9151 ports or detached children.
 
 import { spawnSync } from "node:child_process"
+import { randomInt } from "node:crypto"
 import { createServer, createConnection as netConnect, isIP, isIPv6, type Server, type Socket } from "node:net"
 import { connect as tlsConnect } from "node:tls"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -154,8 +155,10 @@ export function renderTorrc(options: {
 
 // Tor gives every distinct SOCKS username its own circuit (IsolateSOCKSAuth),
 // so rotating the username rotates the exit without waiting on NEWNYM's 10s
-// rate limit.
-let torCircuit = 0
+// rate limit. Start at a per-process random offset so a restarted app never
+// reuses usernames/circuits from a still-warm Tor daemon (which would pin the
+// "new" circuit to an old, already-burned exit IP).
+let torCircuit = randomInt(1_000_000, 1_000_000_000)
 
 export function torCircuitUser(): string {
   return `oi${torCircuit}`
@@ -1479,7 +1482,7 @@ export async function rotateTor(options: {
   }
   step(`setconf=ok excluded=${excluded || "none"}`)
 
-  const circuit = nextTorCircuit()
+  let circuit = nextTorCircuit()
   step(`circuit=${circuit}`)
   if (options.tunnel.httpPort !== undefined) dropTorTunnels(options.tunnel.httpPort)
   else dropTorTunnels()
@@ -1488,13 +1491,16 @@ export async function rotateTor(options: {
   let latest: string | undefined
   let lastError = "Tor did not answer after the new circuit."
   for (let attempt = 0; attempt < 40; attempt++) {
-    const proof = await probeTorExit(options.tunnel.socksPort, 8_000)
+    const proof = await probeTorExit(options.tunnel.socksPort, 8_000, { username: circuit })
     if (proof.ok) {
       latest = proof.ip
       if (!options.ipBefore || proof.ip !== options.ipBefore) break
     } else {
       lastError = proof.error
     }
+    // Each retry gets a brand-new SOCKS username/circuit instead of reusing
+    // the same isolated circuit (which would keep returning the same exit).
+    if (attempt < 39) circuit = nextTorCircuit()
     await sleep(400)
   }
   if (!latest) {
