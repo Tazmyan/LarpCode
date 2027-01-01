@@ -78,6 +78,10 @@ const platform = (input: { updateReady?: boolean; egress?: string }): Platform =
   },
   larpcode: {
     updateStatus: async () => (input.updateReady ? { ready: true, version: "1.0.3" } : { ready: false }),
+    checkUpdate: async () =>
+      input.updateReady
+        ? { ok: true, available: true, currentVersion: "1.0.2", version: "1.0.3" }
+        : { ok: true, available: false, currentVersion: "1.0.2" },
     installUpdate: async () => ({ ok: true }),
     confirmUpdate: async () => ({ ok: true }),
     onUpdateReady: () => () => undefined,

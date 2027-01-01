@@ -3,11 +3,12 @@ export * as LarpcodeEgressIdentityPlugin from "./larpcode-egress-identity.js"
 import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Provider } from "@opencode/schema/provider"
 import { Hash } from "@opencode/util/hash"
-import { getEgressSnapshot } from "@opencode/util/larpcode-egress-state"
-import { egressIdentityEpoch } from "@opencode/util/larpcode-identity-epoch"
+import { getEgressSnapshot, writeDiag } from "@opencode/util/larpcode-egress-state"
+import { bumpEgressIdentityGeneration, egressIdentityEpoch } from "@opencode/util/larpcode-identity-epoch"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { randomBytes } from "node:crypto"
 import { Effect } from "effect"
+import { recordIdentityLimit, recordIdentityOk, type SessionIdentityState } from "../larpcode-identity-streak.js"
 
 // LarpCode shape-valid egress identity rotation.
 //
@@ -27,6 +28,13 @@ import { Effect } from "effect"
 // so the hash keeps a real time prefix and hashes only the random tail. This
 // changes the ids the gateway sees without changing the request shape; live
 // verification against the gateway is still required before relying on it.
+//
+// One-shot lock recovery: when a session keeps hitting a free-limit response
+// after only one clean turn following each refresh, it is in a one-shot lock
+// pattern. Each subsequent clean 2xx then proactively advances the persisted
+// generation (with a periodic probe skip) so the next request does not burn a
+// guaranteed 429 retry. Three consecutive clean unrotated responses clear the
+// lock state.
 
 const NONCE_KEY = "larpcode.egress.identity.nonce"
 const MINTED_KEY_PREFIX = "larpcode.egress.identity.minted."
@@ -192,6 +200,7 @@ export const Plugin = define({
     const nonce = yield* nonceOf(ctx.storage)
     const issuedHashes = new Set<string>()
     const issuedCacheKeys = new Set<string>()
+    const limitStates = new Map<string, SessionIdentityState>()
 
     const isMinted = Effect.fn("LarpcodeEgressIdentity.isMinted")(function* (id: string) {
       if (issuedHashes.has(id) || issuedCacheKeys.has(id)) return true
@@ -319,7 +328,32 @@ export const Plugin = define({
         }).pipe(Effect.catch(() => Effect.void)),
     )
 
-    // IDs intentionally rotate only when the exit IP epoch changes (not on
-    // limit responses or same-IP rotations), so prompt caches stay coherent.
+    // Observe outcomes for one-shot lock recovery. The auto-rotate plugin
+    // advances the generation on every confirmed limit; this hook only adds
+    // proactive advances after clean responses while a lock pattern is active.
+    yield* ctx.session.hook(
+      "http.response",
+      (event) =>
+        Effect.gen(function* () {
+          if (!appliesTo(event)) return
+          const snapshot = getEgressSnapshot()
+          if (snapshot.mode === "direct") return
+          const sessionID = event.sessionID === undefined ? undefined : String(event.sessionID)
+          if (!sessionID) return
+          const ipEpoch = egressIdentityEpoch(snapshot.exitIp)
+          if (event.response.ok) {
+            if (!recordIdentityOk(limitStates, sessionID, ipEpoch)) return
+            const generation = bumpEgressIdentityGeneration(snapshot.exitIp)
+            writeDiag(
+              `[egress] one-shot proactive identity bump session=${sessionID} exit=${snapshot.exitIp ?? "unknown"} generation=${generation}`,
+            )
+            return
+          }
+          if (event.response.status !== 429 && event.response.status !== 403) return
+          const body = yield* Effect.promise(() => event.response.clone().text().catch(() => ""))
+          if (!body.includes("FreeUsageLimitError")) return
+          recordIdentityLimit(limitStates, sessionID, ipEpoch)
+        }).pipe(Effect.catch(() => Effect.void)),
+    )
   }),
 })

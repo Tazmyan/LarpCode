@@ -5,7 +5,7 @@ import {
   EGRESS_PROXY_STATUS_CHANNEL,
   type EgressProxyPublic,
 } from "../shared/egress-proxy"
-import type { UpdateInfoPublic } from "./types"
+import type { UpdateCheckPublic, UpdateInfoPublic } from "./types"
 import {
   DragCancelEvent,
   IpcTransportPort,
@@ -78,6 +78,7 @@ contextBridge.exposeInMainWorld("electron", {
       const r = await (ipcRenderer.invoke("larpcode:update-status") as Promise<{ ready: boolean; version?: string }>)
       return r?.ready ? { ready: true, version: r.version } : { ready: false }
     },
+    checkUpdate: () => ipcRenderer.invoke("larpcode:update-check") as Promise<UpdateCheckPublic>,
     installUpdate: () => ipcRenderer.invoke("larpcode:update-install") as Promise<{ ok: boolean; message?: string }>,
     // Native confirm dialog — the renderer's window.confirm() is suppressed
     // in sandboxed Chromium contexts under some Electron builds (the dialog

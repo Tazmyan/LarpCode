@@ -5,6 +5,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { app, BrowserWindow, screen, shell } from "electron"
 import { resolveExternalURL } from "../files/external-url"
+import { applyWindowAppDetails, resolveIconsDir } from "../icons"
 import { devToolsEnabled } from "../service/shield"
 import { windowArguments } from "./bootstrap"
 import { WINDOW_IDS_KEY } from "../storage/keys"
@@ -111,7 +112,7 @@ export function createEarlyWindow() {
   const file = path.join(app.getPath("userData"), windowStateFile(id))
   const state = resolveWindowState(readWindowState(file), { width: 1280, height: 800 }, displays)
   const zoom = storedZoomLevel()
-  const icons = app.isPackaged ? path.join(process.resourcesPath, "icons") : path.join(root, "../../resources/icons")
+  const icons = resolveIconsDir(path.join(root, "../../resources/icons"))
 
   // On Windows, maximize() on a hidden window shows it with SW_SHOWMAXIMIZED, so it never paints at
   // its normal bounds first. macOS does not reliably enter fullscreen while hidden, so it shows first.
@@ -144,6 +145,7 @@ export function createEarlyWindow() {
     },
   })
 
+  applyWindowAppDetails(win, icons)
   manageWindowState(win, file, state, displays)
 
   if (deferReveal) win.show()

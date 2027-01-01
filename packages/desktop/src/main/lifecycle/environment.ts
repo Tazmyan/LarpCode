@@ -1,10 +1,12 @@
+import { existsSync } from "node:fs"
 import { access, unlink } from "node:fs/promises"
 import http from "node:http"
 import { getCACertificates, setDefaultCACertificates } from "node:tls"
 import { app, shell } from "electron"
 import { Effect, Path } from "effect"
 import { APP_USER_MODEL_ID } from "../constants"
-import { isCollidingDevShortcut } from "../identity"
+import { resolveIconPath } from "../icons"
+import { isCollidingDevShortcut, isStaleAppShortcut } from "../identity"
 import { DesktopPaths } from "../paths"
 import { getUserShell, loadShellEnv } from "../service/shell-env"
 import { registerRendererProtocol, setDockIcon, setProtocolReporter } from "../windows"
@@ -72,6 +74,7 @@ export const prepareDesktop = Effect.gen(function* () {
   setDockIcon(path, paths)
   applySpellcheck()
   yield* removeCollidingDevShortcut
+  yield* cleanStaleLarpcodeShortcuts
 })
 
 // Earlier unpackaged dev runs shared `ai.opencode.desktop.dev`, so Electron's Windows toast
@@ -114,6 +117,84 @@ const removeCollidingDevShortcut = Effect.gen(function* () {
     ),
     Effect.catch((error) => Effect.logWarning("failed to remove colliding Electron Start Menu shortcut", { error })),
   )
+})
+
+// Remove/repair old LarpCode shortcuts that still claim this channel's AUMID
+// but point at an outdated executable (for example an unpacked dist/ LarpCode.exe
+// left behind before installing the custom Inno build). Start Menu's proper
+// shortcut is owned by the installer under Programs\LarpCode, so a stale root
+// LarpCode.lnk is removed; a stale Desktop shortcut is repointed in place.
+const cleanStaleLarpcodeShortcuts = Effect.gen(function* () {
+  if (process.platform !== "win32") return
+  const path = yield* Path.Path
+  const appPath = app.getAppPath()
+  const launcher =
+    path.basename(appPath).toLowerCase() === "desktop-pkg"
+      ? (() => {
+          const candidate = path.join(path.dirname(appPath), "shortcuts", "LarpCode.vbs")
+          return existsSync(candidate) ? candidate : undefined
+        })()
+      : undefined
+  const validTargets = [process.execPath, ...(launcher ? [launcher] : [])]
+  const startMenuShortcut = path.join(
+    app.getPath("appData"),
+    "Microsoft",
+    "Windows",
+    "Start Menu",
+    "Programs",
+    "LarpCode.lnk",
+  )
+  const desktopShortcut = path.join(app.getPath("desktop"), "LarpCode.lnk")
+  const icon = resolveIconPath(path.join(appPath, "resources", "icons"), "icon.ico")
+  const repairTarget = launcher ?? process.execPath
+
+  for (const entry of [
+    { file: startMenuShortcut, repair: false },
+    { file: desktopShortcut, repair: true },
+  ]) {
+    const exists = yield* Effect.tryPromise(() => access(entry.file)).pipe(
+      Effect.as(true),
+      Effect.orElseSucceed(() => false),
+    )
+    if (!exists) continue
+
+    const shortcut = yield* Effect.try(() => shell.readShortcutLink(entry.file)).pipe(
+      Effect.orElseSucceed(() => undefined),
+    )
+    if (!shortcut || !isStaleAppShortcut(shortcut, APP_USER_MODEL_ID, validTargets)) continue
+
+    if (entry.repair) {
+      yield* Effect.try(() =>
+        shell.writeShortcutLink(entry.file, "update", {
+          target: repairTarget,
+          icon: existsSync(icon) ? icon : process.execPath,
+          iconIndex: 0,
+          appUserModelId: APP_USER_MODEL_ID,
+        }),
+      ).pipe(
+        Effect.andThen(
+          Effect.logInfo("repaired stale LarpCode shortcut", {
+            shortcutPath: entry.file,
+            previousTarget: shortcut.target,
+            target: repairTarget,
+          }),
+        ),
+        Effect.catch((error) => Effect.logWarning("failed to repair stale LarpCode shortcut", { error })),
+      )
+      continue
+    }
+
+    yield* Effect.tryPromise(() => unlink(entry.file)).pipe(
+      Effect.andThen(
+        Effect.logInfo("removed stale LarpCode shortcut", {
+          shortcutPath: entry.file,
+          target: shortcut.target,
+          appUserModelID: APP_USER_MODEL_ID,
+        }),
+      ),
+      Effect.catch((error) => Effect.logWarning("failed to remove stale LarpCode shortcut", { error })),
+    )
+  }
 })
 
 export const loadProxyEnvironment = Effect.gen(function* () {

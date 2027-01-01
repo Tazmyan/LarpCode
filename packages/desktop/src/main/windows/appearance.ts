@@ -8,6 +8,7 @@ import {
   WindowPinchZoomChanged,
   WindowZoomChanged,
 } from "../../shared/ipc-rpc/events"
+import { resolveIconsDir } from "../icons"
 import { emitIpcEvent } from "../ipc-events"
 import type { DesktopPaths } from "../paths"
 import { BACKGROUND_COLOR_KEY, PINCH_ZOOM_ENABLED_KEY, ZOOM_LEVEL_KEY } from "../storage/keys"
@@ -207,8 +208,8 @@ export function wireFocus(win: BrowserWindow) {
   win.on("blur", () => send(false))
 }
 
-function iconsDir(path: Path.Path, paths: DesktopPaths.Resolved) {
-  return app.isPackaged ? path.join(process.resourcesPath, "icons") : path.join(paths.developmentResourcesRoot, "icons")
+function iconsDir(_path: Path.Path, paths: DesktopPaths.Resolved) {
+  return resolveIconsDir(_path.join(paths.developmentResourcesRoot, "icons"))
 }
 
 function iconPath(path: Path.Path, paths: DesktopPaths.Resolved) {

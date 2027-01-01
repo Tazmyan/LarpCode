@@ -40,6 +40,7 @@ export function createDesktopPlatform(api: ElectronAPI, windowState: DesktopWind
     },
     larpcode: {
       updateStatus: () => window.electron.larpcode.updateStatus(),
+      checkUpdate: () => window.electron.larpcode.checkUpdate(),
       installUpdate: () => window.electron.larpcode.installUpdate(),
       confirmUpdate: (info) => window.electron.larpcode.confirmUpdate(info),
       onUpdateReady: (callback) => window.electron.larpcode.onUpdateReady(callback),

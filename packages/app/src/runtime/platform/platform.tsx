@@ -267,6 +267,14 @@ type PlatformBase = {
   /** Desktop update, website and version bridge. Absent in the web build. */
   larpcode?: {
     updateStatus(): Promise<{ ready: boolean; version?: string }>
+    checkUpdate(): Promise<{
+      ok: boolean
+      available: boolean
+      currentVersion: string
+      version?: string
+      latestVersion?: string
+      error?: string
+    }>
     installUpdate(): Promise<{ ok: boolean; message?: string }>
     confirmUpdate(info: { version: string }): Promise<{ ok: boolean }>
     onUpdateReady(callback: (info: { version: string }) => void): () => void

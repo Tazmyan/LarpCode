@@ -222,8 +222,9 @@ describe("egress identity plugin", () => {
     await plugin.run("model.request", sameIp)
     expect(sameIp.headers["x-opencode-session-id"]).toBe(firstHashed)
 
-    // No limit-response hook exists to force a rotation on the same IP.
-    expect(plugin.hooks.has("http.response")).toBe(false)
+    // The response hook exists for one-shot lock observation, but a normal
+    // same-IP rotation does not advance the generation.
+    expect(plugin.hooks.has("http.response")).toBe(true)
 
     // Moving to a different exit IP starts a new identity epoch.
     setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.9", rotatedAt: 300 })
@@ -231,6 +232,50 @@ describe("egress identity plugin", () => {
     await plugin.run("model.request", newIp)
     expect(newIp.headers["x-opencode-session-id"]).not.toBe(firstHashed)
     expect(newIp.headers["x-opencode-session-id"]).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
+  })
+
+  test("proactively bumps the generation after a one-shot lock pattern", async () => {
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 100 })
+    const plugin = await install()
+    const responseEvent = (status: number, body: string) => ({
+      sessionID: "ses_locked",
+      model: { providerID: "opencode", modelID: "deepseek-v4.1-flash-free" },
+      request: { url: "https://opencode.ai/v1/messages" },
+      response: new Response(body, { status }),
+    })
+    const limit = async () => {
+      await plugin.run("http.response", responseEvent(429, JSON.stringify({ error: "FreeUsageLimitError" })))
+      // The auto-rotate plugin performs this bump on every confirmed limit.
+      bumpEgressIdentityGeneration("203.0.113.5")
+    }
+
+    // First limit, one clean turn, then another limit: one-shot lock signature.
+    await limit()
+    await plugin.run("http.response", responseEvent(200, "ok"))
+    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5\u0000g1")
+    await limit()
+    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5\u0000g2")
+
+    // The next clean 2xx proactively advances the generation.
+    await plugin.run("http.response", responseEvent(200, "ok"))
+    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5\u0000g3")
+  })
+
+  test("does not proactively bump generations for a session without a lock pattern", async () => {
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 100 })
+    const plugin = await install()
+    const responseEvent = (status: number, body: string) => ({
+      sessionID: "ses_normal",
+      model: { providerID: "opencode", modelID: "deepseek-v4.1-flash-free" },
+      request: { url: "https://opencode.ai/v1/messages" },
+      response: new Response(body, { status }),
+    })
+    await plugin.run("http.response", responseEvent(429, '{"error":"FreeUsageLimitError"}'))
+    bumpEgressIdentityGeneration("203.0.113.5")
+    for (let index = 0; index < 5; index++) {
+      await plugin.run("http.response", responseEvent(200, "ok"))
+    }
+    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5\u0000g1")
   })
 
   test("rewrites WebSocket handshake headers and respects the enable/provider gates", async () => {

@@ -43,3 +43,21 @@ export function isCollidingDevShortcut(
 
   return path.win32.normalize(shortcut.target).toLowerCase() !== path.win32.normalize(execPath).toLowerCase()
 }
+
+/**
+ * A shortcut claiming this channel's AUMID is stale when its target is neither
+ * the running executable nor one of the current install's launchers (for
+ * example the custom Inno Setup LarpCode.vbs). Old unpacked/dev shortcuts with
+ * the same AUMID otherwise shadow the installed app in Windows Search and the
+ * taskbar.
+ */
+export function isStaleAppShortcut(
+  shortcut: { readonly appUserModelId?: string; readonly target?: string },
+  appUserModelID: string,
+  validTargets: readonly string[],
+) {
+  if (!shortcut.appUserModelId || !shortcut.target) return false
+  if (shortcut.appUserModelId.toLowerCase() !== appUserModelID.toLowerCase()) return false
+  const target = path.win32.normalize(shortcut.target).toLowerCase()
+  return !validTargets.some((valid) => path.win32.normalize(valid).toLowerCase() === target)
+}

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { app, BrowserWindow, nativeTheme, screen } from "electron"
 import { Effect, FileSystem, Path } from "effect"
 import { openExternalURL } from "../files"
+import { applyWindowAppDetails } from "../icons"
 import { scoped } from "../native/logging"
 import { DesktopPaths } from "../paths"
 import { DesktopStorage } from "../storage"
@@ -188,6 +189,8 @@ export const mainWindows = Effect.fn("Window.make")(function* (input: {
         },
       })
 
+    applyWindowAppDetails(win, path.join(paths.developmentResourcesRoot, "icons"))
+
     // The early window was secured and loaded when it was created.
     if (!early) {
       allowRendererPermissions(win)
@@ -305,6 +308,7 @@ export const mainWindows = Effect.fn("Window.make")(function* (input: {
       },
     })
 
+    applyWindowAppDetails(win, path.join(paths.developmentResourcesRoot, "icons"))
     allowRendererPermissions(win)
     wireNavigationPolicy(win, (external) => runFork(openExternalURL(external)))
     wireRendererHeaders(win)

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { isCollidingDevShortcut, resolveIdentity } from "./identity"
+import { isCollidingDevShortcut, isStaleAppShortcut, resolveIdentity } from "./identity"
 
 test.each([
   {
@@ -81,4 +81,44 @@ test.each([
   },
 ])("isCollidingDevShortcut returns $expected for $name", ({ shortcut, expected }) => {
   expect(isCollidingDevShortcut(shortcut, "ai.larpcode.desktop.dev", installedExe)).toBe(expected)
+})
+
+const installedVbs = "C:\\Program Files\\LarpCode\\shortcuts\\LarpCode.vbs"
+
+test.each([
+  {
+    name: "old unpacked shortcut claiming the installed AUMID",
+    shortcut: {
+      appUserModelId: "ai.larpcode.desktop",
+      target: "C:\\Users\\user\\Downloads\\larpcode\\dist\\desktop\\app\\LarpCode.exe",
+    },
+    expected: true,
+  },
+  {
+    name: "shortcut targeting the installed Inno launcher",
+    shortcut: { appUserModelId: "ai.larpcode.desktop", target: installedVbs.toUpperCase() },
+    expected: false,
+  },
+  {
+    name: "shortcut targeting the running executable",
+    shortcut: { appUserModelId: "AI.LARPCODE.DESKTOP", target: "C:\\Program Files\\LarpCode\\LarpCode.exe" },
+    expected: false,
+  },
+  {
+    name: "shortcut for another channel",
+    shortcut: { appUserModelId: "ai.larpcode.desktop.dev", target: installedVbs },
+    expected: false,
+  },
+  {
+    name: "shortcut without an AUMID or target",
+    shortcut: { target: installedVbs },
+    expected: false,
+  },
+])("isStaleAppShortcut returns $expected for $name", ({ shortcut, expected }) => {
+  expect(
+    isStaleAppShortcut(shortcut, "ai.larpcode.desktop", [
+      "C:\\Program Files\\LarpCode\\LarpCode.exe",
+      installedVbs,
+    ]),
+  ).toBe(expected)
 })

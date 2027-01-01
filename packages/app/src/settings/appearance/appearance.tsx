@@ -1,8 +1,10 @@
-import { Component, Show } from "solid-js"
+import { Component, createSignal, onMount, Show } from "solid-js"
+import { Button } from "@opencode/ui/button"
 import { Select } from "@opencode/ui/select"
 import { TextInput } from "@opencode/ui/text-input"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ExternalLink } from "@/runtime/platform/external-link"
+import { clearWallpaper, hasWallpaper, readClear, saveClear, saveWallpaper } from "@/larpcode-clear"
 import { SettingsList } from "@/settings/list"
 import { SettingsRow } from "@/settings/row"
 import { createAppearanceSettingsController, type AppearanceSettingsController } from "@/settings/general/controllers"
@@ -70,6 +72,99 @@ const FontSetting: Component<{
   )
 }
 
+const WallpaperSetting: Component = () => {
+  const language = useLanguage()
+  const [present, setPresent] = createSignal(false)
+  const [busy, setBusy] = createSignal(false)
+  const [error, setError] = createSignal<string>()
+  let input: HTMLInputElement | undefined
+
+  onMount(() => {
+    void hasWallpaper().then(setPresent)
+  })
+
+  const choose = async (file: File | undefined) => {
+    if (!file || busy()) return
+    setBusy(true)
+    setError(undefined)
+    const failure = await saveWallpaper(file)
+    if (failure) {
+      setError(
+        failure.code === "type"
+          ? language.t("shell.wallpaper.error.type")
+          : failure.code === "size"
+            ? language.t("shell.wallpaper.error.size")
+            : language.t("shell.wallpaper.error.save", { error: failure.detail }),
+      )
+      setBusy(false)
+      return
+    }
+    saveClear({ ...readClear(), wallpaper: "custom" })
+    setPresent(true)
+    setBusy(false)
+  }
+
+  const remove = async () => {
+    if (busy()) return
+    setBusy(true)
+    setError(undefined)
+    await clearWallpaper()
+    saveClear({ ...readClear(), wallpaper: "none" })
+    setPresent(false)
+    setBusy(false)
+  }
+
+  return (
+    <SettingsRow
+      title={language.t("settings.appearance.row.wallpaper.title")}
+      description={language.t("settings.appearance.row.wallpaper.description")}
+    >
+      <div class="flex flex-col items-end gap-1">
+        <div class="flex items-center gap-2">
+          <input
+            ref={input}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            class="sr-only"
+            data-action="settings-wallpaper-input"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0]
+              // Clear the value so selecting the same file again still fires change.
+              event.currentTarget.value = ""
+              void choose(file)
+            }}
+          />
+          <Button
+            data-action="settings-wallpaper-upload"
+            size="normal"
+            variant="outline"
+            disabled={busy()}
+            onClick={() => input?.click()}
+          >
+            {present()
+              ? language.t("settings.appearance.row.wallpaper.replace")
+              : language.t("settings.appearance.row.wallpaper.upload")}
+          </Button>
+          <Show when={present()}>
+            <Button
+              data-action="settings-wallpaper-remove"
+              size="normal"
+              variant="ghost-muted"
+              disabled={busy()}
+              onClick={() => void remove()}
+            >
+              {language.t("settings.appearance.row.wallpaper.remove")}
+            </Button>
+          </Show>
+        </div>
+        <Show when={error()}>
+          {(message) => <span class="text-11-regular text-v2-state-fg-danger">{message()}</span>}
+        </Show>
+      </div>
+    </SettingsRow>
+  )
+}
+
 export const SettingsAppearance: Component = () => {
   const language = useLanguage()
   const appearance = createAppearanceSettingsController()
@@ -122,6 +217,8 @@ export const SettingsAppearance: Component = () => {
             >
               <ThemePicker theme={appearance.theme} />
             </SettingsRow>
+
+            <WallpaperSetting />
 
             <FontSetting kind="ui" fonts={appearance.fonts} />
             <FontSetting kind="code" fonts={appearance.fonts} />

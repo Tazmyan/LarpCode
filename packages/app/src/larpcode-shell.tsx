@@ -1,4 +1,4 @@
-import { createEffect, createMemo, For, onCleanup, onMount, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import { createMediaQuery } from "@solid-primitives/media"
 import { Popover } from "@kobalte/core/popover"
@@ -20,6 +20,7 @@ import { LarpcodeConsoleAccount } from "@/larpcode-console-account"
 import { KITS, readSchemePreference, themeKit, type SchemePreference } from "@/larpcode-themes"
 import { applyScheme, applyThemeSelection, readTheme } from "@/larpcode-theme-runtime"
 import { LarpcodeEgressIndicator } from "@/larpcode-egress-indicator"
+import { showToast } from "@/shell/notifications/toast"
 import {
   initialState as initialResetState,
   doneRecord,
@@ -757,6 +758,49 @@ export function LarpcodeActionMenu() {
   const about = useSettingsDialog("about")
   const appearance = useSettingsDialog("appearance")
   const providers = useSettingsDialog("providers")
+  const [checkingUpdate, setCheckingUpdate] = createSignal(false)
+
+  const checkUpdate = async () => {
+    const bridge = platform.larpcode
+    if (!bridge || checkingUpdate()) return
+    setCheckingUpdate(true)
+    try {
+      const result: {
+        ok: boolean
+        available: boolean
+        currentVersion: string
+        version?: string
+        latestVersion?: string
+        error?: string
+      } = await bridge.checkUpdate().catch((error: unknown) => ({
+        ok: false,
+        available: false,
+        currentVersion: "",
+        error: error instanceof Error ? error.message : String(error),
+      }))
+      if (!result.ok) {
+        showToast({
+          variant: "error",
+          title: language.t("shell.action.updateCheckError", { error: result.error ?? "" }),
+        })
+        return
+      }
+      if (result.available && result.version) {
+        dispatchUpdate({ type: "available", info: { version: result.version } })
+        showToast({
+          variant: "success",
+          title: language.t("shell.action.updateAvailable", { version: result.version }),
+        })
+        return
+      }
+      showToast({
+        variant: "success",
+        title: language.t("shell.action.upToDate", { version: result.currentVersion }),
+      })
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
 
   const website = () => {
     if (platform.larpcode) {
@@ -804,6 +848,11 @@ export function LarpcodeActionMenu() {
               onSelect={() => void installUpdate(language, platform)}
             >
               {updateLabel()}
+            </Menu.Item>
+            <Menu.Item disabled={checkingUpdate()} onSelect={() => void checkUpdate()}>
+              {checkingUpdate()
+                ? language.t("shell.action.checkingUpdate")
+                : language.t("shell.action.checkUpdate")}
             </Menu.Item>
             <Menu.Item onSelect={() => appearance()}>{language.t("shell.action.theme")}</Menu.Item>
             <Menu.Separator />

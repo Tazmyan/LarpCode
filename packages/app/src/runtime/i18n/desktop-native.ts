@@ -332,6 +332,12 @@ export const DESKTOP_NATIVE_ENGLISH = {
   "desktop.update.error.noUpdate": "No update is ready.",
   "desktop.update.error.installerMissing": "The installer is missing. Antivirus may have quarantined it.",
   "desktop.update.error.startFailed": "The installer failed to start: {{error}}",
+  "desktop.update.error.feedHttp": "The update feed returned HTTP {{detail}}.",
+  "desktop.update.error.feedInvalid": "The update feed is invalid: {{detail}}.",
+  "desktop.update.error.downloadHttp": "The update download returned HTTP {{detail}}.",
+  "desktop.update.error.downloadChecksum": "The downloaded installer failed its checksum check.",
+  "desktop.update.error.installerInvalid": "The downloaded installer is invalid. Try again.",
+  "desktop.update.error.checkFailed": "Update check failed: {{detail}}",
   "desktop.backgroundNotice.detail":
     "Your sessions, terminals and MCP servers keep going after you quit. You can change this anytime in Settings > General.",
   "desktop.backgroundNotice.quit": "Quit",

@@ -4,10 +4,20 @@ import type { WindowBootstrap } from "../shared/window-bootstrap"
 
 export type UpdateInfoPublic = { version: string }
 
+export type UpdateCheckPublic = {
+  ok: boolean
+  available: boolean
+  currentVersion: string
+  version?: string
+  latestVersion?: string
+  error?: string
+}
+
 export type LarpcodeBridge = {
   themeGet(): Promise<string | null>
   themeSet(id: string): Promise<{ ok: boolean }>
   updateStatus(): Promise<{ ready: boolean; version?: string }>
+  checkUpdate(): Promise<UpdateCheckPublic>
   installUpdate(): Promise<{ ok: boolean; message?: string }>
   confirmUpdate(info: { version: string }): Promise<{ ok: boolean }>
   onUpdateReady(fn: (info: UpdateInfoPublic) => void): () => void

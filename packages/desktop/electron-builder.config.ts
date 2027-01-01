@@ -143,6 +143,12 @@ const getBase = (appId: string): Configuration => {
         to: "",
         filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"],
       },
+      {
+        // Windows taskbar/relaunch metadata and BrowserWindow need a real file
+        // path outside app.asar; resolveIconsDir() finds this first.
+        from: "resources/icons",
+        to: "icons",
+      },
     ],
     // Electron stores cookies in plain text by default. The browser pane keeps sign-ins, so encrypt them with the OS
     // key store (Keychain, DPAPI, libsecret or kwallet). This is one-way: turning it off again loses every cookie.

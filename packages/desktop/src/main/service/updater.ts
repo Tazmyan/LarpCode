@@ -3,16 +3,22 @@
 // Polls the public GitHub release feed for `update.json`, downloads the Inno
 // Setup installer to %TEMP%, verifies its sha256, and surfaces an update action
 // in the titlebar/About via the renderer. Clicking "Install update" closes the
-// app and launches the installer with /SILENT /CLOSEAPPLICATIONS
-// /FORCEAPPLICATIONS so the running electron is killed, files replaced, and the
-// new version relaunched automatically.
+// app and launches the installer with /SILENT /SUPPRESSMSGBOXES
+// /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS so the running electron is killed,
+// files replaced, and the new version relaunched automatically.
 //
 // Security properties:
 // - The feed is public and unauthenticated. No license key or machine id
 //   leaves the app while checking for updates.
-// - The downloaded installer's sha256 is verified against the value in
-//   `update.json` BEFORE spawn. A tampered mirror or a corrupted download
-//   fails this check and nothing runs.
+// - The feed must be a bounded JSON object with a plain semver version, a
+//   release-asset URL from the pinned Tazmyan/LarpCode GitHub repository, and a
+//   64-hex sha256.
+// - Redirects are only followed to github.com / githubusercontent.com hosts.
+// - The feed and installer are size-capped; the installer streams to a temp
+//   file, is hashed while it downloads, and is only renamed into place after
+//   the checksum and PE header match.
+// - The installer is verified again before spawn; spawn errors and early
+//   non-zero exits are reported instead of quitting the app silently.
 // - Only an https URL is accepted from the feed.
 //
 // What this does NOT do:
@@ -29,117 +35,308 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { nativeT } from "../native/translations"
 import { VERSION } from "../constants"
+import {
+  INSTALLER_ARGS,
+  MAX_FEED_BYTES,
+  MAX_INSTALLER_BYTES,
+  MIN_INSTALLER_BYTES,
+  UPDATE_FEED,
+  compareVersions,
+  hasPeHeader,
+  installerFileName,
+  isTrustedResponseUrl,
+  parseUpdateFeed,
+  readBytesLimited,
+  type UpdateMeta,
+} from "./updater-feed"
 
 const POLL_INITIAL_DELAY_MS = 30_000
 const POLL_INTERVAL_MS = 6 * 60 * 60 * 1000
 const FETCH_TIMEOUT_MS = 10_000
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000
+const INSTALLER_START_GRACE_MS = 1_500
 
-const UPDATE_FEED = "https://github.com/Tazmyan/LarpCode/releases/latest/download/update.json"
-
-type UpdateMeta = {
-  version: string
-  url: string
-  sha256: string
+type UpdateFailure = {
+  readonly code:
+    | "feedRequest"
+    | "feedHttp"
+    | "feedRedirect"
+    | "feedInvalid"
+    | "downloadRequest"
+    | "downloadHttp"
+    | "downloadRedirect"
+    | "downloadSize"
+    | "downloadFailed"
+    | "downloadHash"
+    | "installerInvalid"
+    | "installerHash"
+    | "installerMissing"
+    | "startFailed"
+    | "noUpdate"
+  readonly detail?: string
 }
+
+export type CheckOutcome =
+  | { readonly ok: true; readonly available: false; readonly currentVersion: string; readonly latestVersion?: string }
+  | { readonly ok: true; readonly available: true; readonly version: string }
+  | { readonly ok: false; readonly failure: UpdateFailure }
+
+type DownloadOutcome =
+  | { readonly ok: true; readonly installerPath: string }
+  | { readonly ok: false; readonly failure: UpdateFailure }
 
 type ReadyUpdate = {
   meta: UpdateMeta
   installerPath: string
 }
 
+export type UpdateCheckResult = {
+  readonly ok: boolean
+  readonly available: boolean
+  readonly currentVersion: string
+  readonly version?: string
+  readonly latestVersion?: string
+  readonly error?: string
+}
+
 let currentUpdate: ReadyUpdate | undefined
 let pollTimer: NodeJS.Timeout | undefined
 let initialTimer: NodeJS.Timeout | undefined
+let checkInFlight: Promise<CheckOutcome> | undefined
 
-// Numeric version compare over dot-separated integer segments, left-pads
-// missing segments with 0. Returns >0 if `a` is newer, <0 if older, 0 if
-// equal. "1.0.2" > "1.0.1". "2.1" > "2.0.99" via left-pad.
-// Semver prerelease tags (-rc1, -beta) are ignored; releases are plain
-// numeric `1.0.0` versions.
-function compareVersions(a: string, b: string): number {
-  const stripTag = (v: string) => v.split(/[-+]/, 1)[0]
-  const sa = stripTag(a).split(".").map((n) => parseInt(n, 10) || 0)
-  const sb = stripTag(b).split(".").map((n) => parseInt(n, 10) || 0)
-  const n = Math.max(sa.length, sb.length)
-  for (let i = 0; i < n; i++) {
-    const d = (sa[i] ?? 0) - (sb[i] ?? 0)
-    if (d !== 0) return d
+function failureMessage(failure: UpdateFailure): string {
+  switch (failure.code) {
+    case "noUpdate":
+      return nativeT("desktop.update.error.noUpdate")
+    case "installerMissing":
+      return nativeT("desktop.update.error.installerMissing")
+    case "startFailed":
+      return nativeT("desktop.update.error.startFailed", { error: failure.detail ?? "" })
+    case "feedHttp":
+      return nativeT("desktop.update.error.feedHttp", { detail: failure.detail ?? "" })
+    case "feedInvalid":
+      return nativeT("desktop.update.error.feedInvalid", { detail: failure.detail ?? "" })
+    case "downloadHttp":
+      return nativeT("desktop.update.error.downloadHttp", { detail: failure.detail ?? "" })
+    case "downloadHash":
+      return nativeT("desktop.update.error.downloadChecksum")
+    case "installerInvalid":
+    case "installerHash":
+      return nativeT("desktop.update.error.installerInvalid")
+    case "feedRequest":
+    case "feedRedirect":
+    case "downloadRequest":
+    case "downloadRedirect":
+    case "downloadSize":
+    case "downloadFailed":
+      return nativeT("desktop.update.error.checkFailed", { detail: failure.detail ?? failure.code })
   }
-  return 0
 }
 
-async function fetchLatest(): Promise<UpdateMeta | undefined> {
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const MAX_REDIRECTS = 5
+
+/**
+ * Follow GitHub release redirects manually so every hop, not only the final
+ * response URL, is checked against the trusted host allowlist.
+ */
+async function fetchTrusted(
+  url: string,
+  init: { signal: AbortSignal; headers?: Record<string, string> },
+): Promise<{ ok: true; response: Response } | { ok: false; detail: string }> {
+  let current = url
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    // Use the app session so the desktop's WARP fail-closed/proxy lifecycle
+    // applies to updater traffic too. Node's global fetch bypasses it.
+    const response = await session.defaultSession.fetch(current, { ...init, redirect: "manual" })
+    if (REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get("location")
+      await response.body?.cancel().catch(() => undefined)
+      if (!location) return { ok: false, detail: "redirect without a Location header" }
+      const next = new URL(location, current).toString()
+      if (!isTrustedResponseUrl(next)) return { ok: false, detail: `untrusted redirect target ${next}` }
+      current = next
+      continue
+    }
+    if (!response.url || !isTrustedResponseUrl(response.url)) {
+      return { ok: false, detail: response.url || "missing final URL" }
+    }
+    return { ok: true, response }
+  }
+  return { ok: false, detail: "too many redirects" }
+}
+
+async function fetchLatest(): Promise<{ ok: true; meta: UpdateMeta } | { ok: false; failure: UpdateFailure }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
   try {
-    // Use the app session so the desktop's WARP fail-closed/proxy lifecycle
-    // applies to updater traffic too. Node's global fetch bypasses it.
-    const resp = await session.defaultSession.fetch(UPDATE_FEED, {
+    const fetched = await fetchTrusted(UPDATE_FEED, {
       signal: controller.signal,
       headers: { "cache-control": "no-store" },
-      redirect: "follow",
     })
-    if (!resp.ok) return undefined
-    const body = (await resp.json()) as {
-      version?: string
-      url?: string
-      sha256?: string
+    if (!fetched.ok) {
+      return { ok: false, failure: { code: "feedRedirect", detail: fetched.detail } }
     }
-    if (!body?.version || !body.url || !body.sha256) return undefined
-    if (!/^https:\/\//.test(body.url)) return undefined
-    if (!/^[0-9a-f]{64}$/i.test(body.sha256)) return undefined
+    const resp = fetched.response
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined)
+      return { ok: false, failure: { code: "feedHttp", detail: `HTTP ${resp.status}` } }
+    }
+    const body = await readBytesLimited(resp, MAX_FEED_BYTES)
+    if (!body.ok) {
+      return { ok: false, failure: { code: "feedInvalid", detail: body.detail } }
+    }
+    const parsed = parseUpdateFeed(new TextDecoder().decode(body.bytes))
+    if (!parsed.ok) return { ok: false, failure: { code: "feedInvalid", detail: parsed.detail } }
+    return { ok: true, meta: parsed.meta }
+  } catch (error) {
     return {
-      version: String(body.version),
-      url: String(body.url),
-      sha256: String(body.sha256).toLowerCase(),
+      ok: false,
+      failure: { code: "feedRequest", detail: error instanceof Error ? error.message : String(error) },
     }
-  } catch {
-    return undefined
   } finally {
     clearTimeout(timer)
   }
 }
 
-async function downloadVerify(meta: UpdateMeta): Promise<string | undefined> {
+async function sha256File(file: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const hash = crypto.createHash("sha256")
+    const stream = fs.createReadStream(file)
+    stream.on("data", (chunk) => hash.update(chunk))
+    stream.on("error", () => resolve(undefined))
+    stream.on("end", () => resolve(hash.digest("hex")))
+  })
+}
+
+async function verifyInstallerFile(meta: UpdateMeta, file: string): Promise<UpdateFailure | undefined> {
+  try {
+    const stat = fs.statSync(file)
+    if (!stat.isFile() || stat.size < MIN_INSTALLER_BYTES || stat.size > MAX_INSTALLER_BYTES) {
+      return { code: "installerInvalid", detail: "unexpected installer size" }
+    }
+    const handle = fs.openSync(file, "r")
+    try {
+      const header = Buffer.alloc(2)
+      const read = fs.readSync(handle, header, 0, 2, 0)
+      if (read !== 2 || !hasPeHeader(header)) {
+        return { code: "installerInvalid", detail: "missing executable header" }
+      }
+    } finally {
+      fs.closeSync(handle)
+    }
+    const actual = await sha256File(file)
+    if (!actual || actual !== meta.sha256) {
+      return { code: "installerHash" }
+    }
+    return undefined
+  } catch (error) {
+    return { code: "installerInvalid", detail: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+async function downloadVerify(meta: UpdateMeta): Promise<DownloadOutcome> {
   const dir = path.join(os.tmpdir(), "larpcode-update")
   try {
     fs.mkdirSync(dir, { recursive: true })
-  } catch {
-    return undefined
+  } catch (error) {
+    return {
+      ok: false,
+      failure: { code: "downloadFailed", detail: error instanceof Error ? error.message : String(error) },
+    }
   }
-  // Fresh filename per version so a failed previous download doesn't
-  // leave a stale file that passes the sha check later for the wrong
-  // version string.
-  const dest = path.join(dir, `LarpCode-Setup-${meta.version.replace(/[^A-Za-z0-9._-]/g, "_")}.exe`)
+  // Fresh filename per version so a failed previous download doesn't leave a
+  // stale file that passes the sha check later for the wrong version string.
+  const dest = path.join(dir, installerFileName(meta.version))
 
+  if (fs.existsSync(dest)) {
+    const existingFailure = await verifyInstallerFile(meta, dest)
+    if (!existingFailure) return { ok: true, installerPath: dest }
+    try {
+      fs.unlinkSync(dest)
+    } catch {
+      /* fall through to a fresh temp filename */
+    }
+  }
+
+  const temp = `${dest}.part-${process.pid}-${Date.now()}`
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS)
-  let buf: Buffer
+  let fd: number | undefined
   try {
-    const resp = await session.defaultSession.fetch(meta.url, { signal: controller.signal })
-    if (!resp.ok) return undefined
-    buf = Buffer.from(await resp.arrayBuffer())
-  } catch {
-    return undefined
+    const fetched = await fetchTrusted(meta.url, { signal: controller.signal })
+    if (!fetched.ok) {
+      return { ok: false, failure: { code: "downloadRedirect", detail: fetched.detail } }
+    }
+    const resp = fetched.response
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined)
+      return { ok: false, failure: { code: "downloadHttp", detail: `HTTP ${resp.status}` } }
+    }
+    const declared = Number(resp.headers.get("content-length"))
+    if (Number.isFinite(declared) && declared > MAX_INSTALLER_BYTES) {
+      await resp.body?.cancel().catch(() => undefined)
+      return { ok: false, failure: { code: "downloadSize", detail: `exceeds ${MAX_INSTALLER_BYTES} bytes` } }
+    }
+    if (!resp.body) {
+      return { ok: false, failure: { code: "downloadFailed", detail: "response has no body" } }
+    }
+    fd = fs.openSync(temp, "wx", 0o755)
+    const hash = crypto.createHash("sha256")
+    const reader = resp.body.getReader()
+    let total = 0
+    let header = Buffer.alloc(0)
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > MAX_INSTALLER_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        return { ok: false, failure: { code: "downloadSize", detail: `exceeds ${MAX_INSTALLER_BYTES} bytes` } }
+      }
+      const chunk = Buffer.from(value)
+      hash.update(chunk)
+      fs.writeSync(fd, chunk)
+      if (header.length < 2) header = Buffer.concat([header, chunk.subarray(0, 2 - header.length)])
+    }
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = undefined
+    if (total < MIN_INSTALLER_BYTES) {
+      return { ok: false, failure: { code: "downloadSize", detail: `only ${total} bytes` } }
+    }
+    if (!hasPeHeader(header)) {
+      return { ok: false, failure: { code: "installerInvalid", detail: "missing executable header" } }
+    }
+    if (hash.digest("hex") !== meta.sha256) {
+      // Do NOT persist a corrupt or tampered installer to disk.
+      return { ok: false, failure: { code: "downloadHash" } }
+    }
+    fs.renameSync(temp, dest)
+    return { ok: true, installerPath: dest }
+  } catch (error) {
+    return {
+      ok: false,
+      failure: { code: "downloadRequest", detail: error instanceof Error ? error.message : String(error) },
+    }
   } finally {
     clearTimeout(timer)
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        /* already closed */
+      }
+    }
+    if (fs.existsSync(temp)) {
+      try {
+        fs.unlinkSync(temp)
+      } catch {
+        /* best-effort cleanup */
+      }
+    }
   }
-
-  const actualSha = crypto.createHash("sha256").update(buf).digest("hex")
-  if (actualSha !== meta.sha256) {
-    // Do NOT persist a corrupt or tampered installer to disk. Silent
-    // failure here just means no update offer surfaces — the user stays
-    // on the current version safely.
-    return undefined
-  }
-
-  try {
-    fs.writeFileSync(dest, buf, { mode: 0o755 })
-  } catch {
-    return undefined
-  }
-  return dest
 }
 
 function notifyRenderer(meta: UpdateMeta): void {
@@ -154,22 +351,63 @@ function notifyRenderer(meta: UpdateMeta): void {
   }
 }
 
-async function tryUpdateCheck(): Promise<void> {
-  // Already have a downloaded update waiting? Don't re-download; the
-  // renderer already offers it. A newer version would still trigger a fresh
-  // download below after we compare.
-  const meta = await fetchLatest()
-  if (!meta) return
-  if (compareVersions(meta.version, VERSION) <= 0) return
-  // Skip if this exact version is already downloaded.
-  if (currentUpdate && currentUpdate.meta.version === meta.version && fs.existsSync(currentUpdate.installerPath)) {
-    notifyRenderer(currentUpdate.meta)
-    return
+async function runUpdateCheck(): Promise<CheckOutcome> {
+  const fetched = await fetchLatest()
+  if (!fetched.ok) return { ok: false, failure: fetched.failure }
+  const meta = fetched.meta
+  const comparison = compareVersions(meta.version, VERSION)
+  if (comparison === undefined) {
+    return { ok: false, failure: { code: "feedInvalid", detail: "current or feed version is invalid" } }
   }
-  const installerPath = await downloadVerify(meta)
-  if (!installerPath) return
-  currentUpdate = { meta, installerPath }
+  if (comparison <= 0) {
+    return { ok: true, available: false, currentVersion: VERSION, latestVersion: meta.version }
+  }
+  // Skip downloading if this exact version is already downloaded and valid.
+  if (currentUpdate && currentUpdate.meta.version === meta.version) {
+    if (!(await verifyInstallerFile(meta, currentUpdate.installerPath))) {
+      notifyRenderer(currentUpdate.meta)
+      return { ok: true, available: true, version: meta.version }
+    }
+    currentUpdate = undefined
+  }
+  const downloaded = await downloadVerify(meta)
+  if (!downloaded.ok) return { ok: false, failure: downloaded.failure }
+  currentUpdate = { meta, installerPath: downloaded.installerPath }
   notifyRenderer(meta)
+  return { ok: true, available: true, version: meta.version }
+}
+
+export function checkForUpdate(): Promise<CheckOutcome> {
+  if (!checkInFlight) {
+    checkInFlight = runUpdateCheck().finally(() => {
+      checkInFlight = undefined
+    })
+  }
+  return checkInFlight
+}
+
+async function tryUpdateCheck(): Promise<void> {
+  await checkForUpdate()
+}
+
+function toPublicResult(outcome: CheckOutcome): UpdateCheckResult {
+  if (!outcome.ok) {
+    return {
+      ok: false,
+      available: false,
+      currentVersion: VERSION,
+      error: failureMessage(outcome.failure),
+    }
+  }
+  if (!outcome.available) {
+    return {
+      ok: true,
+      available: false,
+      currentVersion: outcome.currentVersion,
+      latestVersion: outcome.latestVersion,
+    }
+  }
+  return { ok: true, available: true, currentVersion: VERSION, version: outcome.version }
 }
 
 // Called once at app.whenReady. Sets up the poll loop and the
@@ -179,6 +417,7 @@ export function registerUpdater(): void {
   try {
     ipcMain.removeHandler("larpcode:update-install")
     ipcMain.removeHandler("larpcode:update-status")
+    ipcMain.removeHandler("larpcode:update-check")
     ipcMain.removeHandler("larpcode:update-confirm")
     ipcMain.removeHandler("larpcode:app-version")
   } catch {
@@ -197,8 +436,15 @@ export function registerUpdater(): void {
 
   ipcMain.handle("larpcode:update-status", async () => {
     if (!currentUpdate) return { ready: false }
+    const failure = await verifyInstallerFile(currentUpdate.meta, currentUpdate.installerPath)
+    if (failure) {
+      currentUpdate = undefined
+      return { ready: false }
+    }
     return { ready: true, version: currentUpdate.meta.version }
   })
+
+  ipcMain.handle("larpcode:update-check", async () => toPublicResult(await checkForUpdate()))
 
   // Native confirm dialog. Renderer used to call window.confirm() which is
   // suppressed in sandboxed Chromium contexts under some Electron builds —
@@ -228,32 +474,23 @@ export function registerUpdater(): void {
   ipcMain.handle("larpcode:app-version", async () => VERSION)
 
   ipcMain.handle("larpcode:update-install", async () => {
-    if (!currentUpdate) return { ok: false, message: nativeT("desktop.update.error.noUpdate") }
-    // Guardrails against the silent-failure patterns that let a stuck install
-    // read as "nothing happens" from the user's side.
-    //
-    //   1. File check. If antivirus quarantined the installer between
-    //      download and click, the path points to nothing. spawn() would
-    //      return a ChildProcess and fire 'error' async — we'd quit before
-    //      the event surfaces. Catch the missing-file case here synchronously.
-    //   2. Spawn error listener with a short wait. CreateProcess failures
-    //      (ENOENT, EACCES, antivirus block) surface on 'error'. Give it a
-    //      tick so we don't false-negative the common case while still
-    //      catching real failures before app.quit() kills the parent.
-    //   3. Early-exit watcher. UAC denied, Inno Setup "already running"
-    //      bail, PE signature refusal — the installer dies within ~2s with
-    //      a non-zero exit. app.quit() would still fire, user sees window
-    //      die, no new version. Watch for exit while we're still alive.
-    if (!fs.existsSync(currentUpdate.installerPath)) {
-      return { ok: false, message: nativeT("desktop.update.error.installerMissing") }
+    if (!currentUpdate) {
+      return { ok: false, message: nativeT("desktop.update.error.noUpdate") }
+    }
+    const ready = currentUpdate
+    // Re-verify right before spawn: antivirus quarantine, partial deletion, or
+    // tampering after download must fail here instead of launching anything.
+    const verification = await verifyInstallerFile(ready.meta, ready.installerPath)
+    if (verification) {
+      currentUpdate = undefined
+      return { ok: false, message: failureMessage(verification) }
     }
 
-    // The installer manifest is asInvoker (per-user), so no elevation is
-    // requested or needed. Launch it directly.
-    const installerArgs = ["/SILENT", "/SUPPRESSMSGBOXES", "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS"]
+    // Launch the Inno Setup installer. Inno's Restart Manager flags plus the
+    // installer's own per-root process kill release file locks before [Files].
     let child: ReturnType<typeof spawn>
     try {
-      child = spawn(currentUpdate.installerPath, installerArgs, {
+      child = spawn(ready.installerPath, [...INSTALLER_ARGS], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
@@ -264,17 +501,33 @@ export function registerUpdater(): void {
         message: nativeT("desktop.update.error.startFailed", { error: (e as Error).message }),
       }
     }
-    const spawnError = await new Promise<string | undefined>((resolve) => {
-      const timer = setTimeout(() => resolve(undefined), 800)
-      child.once("error", (cause) => {
+    const early = await new Promise<
+      | { readonly kind: "started" }
+      | { readonly kind: "error"; readonly message: string }
+      | { readonly kind: "exit"; readonly code: number | null; readonly signal: NodeJS.Signals | null }
+    >((resolve) => {
+      let settled = false
+      const finish = (result: { kind: "started" } | { kind: "error"; message: string } | { kind: "exit"; code: number | null; signal: NodeJS.Signals | null }) => {
+        if (settled) return
+        settled = true
         clearTimeout(timer)
-        resolve(cause.message)
-      })
+        resolve(result)
+      }
+      const timer = setTimeout(() => finish({ kind: "started" }), INSTALLER_START_GRACE_MS)
+      child.once("error", (cause) => finish({ kind: "error", message: cause.message }))
+      child.once("exit", (code, signal) => finish({ kind: "exit", code, signal }))
     })
-    if (spawnError) {
+    if (early.kind === "error") {
       return {
         ok: false,
-        message: nativeT("desktop.update.error.startFailed", { error: spawnError }),
+        message: nativeT("desktop.update.error.startFailed", { error: early.message }),
+      }
+    }
+    if (early.kind === "exit" && early.code !== 0) {
+      const detail = early.code !== null ? `exit code ${early.code}` : `signal ${early.signal ?? "unknown"}`
+      return {
+        ok: false,
+        message: nativeT("desktop.update.error.startFailed", { error: detail }),
       }
     }
     child.unref()
