@@ -69,6 +69,8 @@ import {
 import { composerHistoryPreviewHeight, composerPopoverActiveID, isComposerPopoverOpen } from "../suggestions/machine"
 import { QuoteCommentEditor } from "./quote-comment"
 import { selectQuoteCommentView, type QuoteCommentController } from "../quote-comment-machine"
+import { LarpcodeAbliteratedToggle } from "@/larpcode-abliterated-toggle"
+import { LarpcodeEgressRotate } from "../egress-rotate"
 import "../attachments/attachments.css"
 import "./editor.css"
 import "@/shell/palette-menu.css"
@@ -624,6 +626,8 @@ export function ComposerEditor(props: ComposerEditorProps) {
                   )}
                 </Show>
               </Show>
+              <LarpcodeAbliteratedToggle />
+              <LarpcodeEgressRotate />
             </div>
           </div>
           <Show when={!touch()}>

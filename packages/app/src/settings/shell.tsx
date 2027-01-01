@@ -28,6 +28,7 @@ import { useWorkspacesPrefetch } from "./workspaces/queries"
 import { SettingsProjects } from "./workspaces/projects"
 import { SettingsExtensions } from "./providers/extensions"
 import { SettingsAbout } from "./about/about"
+import { SettingsNetwork } from "./general/larpcode-egress"
 import { SettingsServerDataScope } from "./server-scope"
 import { SettingsNavigation, SettingsPanel, type SettingsNavGroup } from "./navigation"
 import { SettingsProjectGeneral } from "./workspaces/project"
@@ -43,6 +44,7 @@ import "@/settings/settings.css"
 const rootClientTabs = [
   { value: "general", icon: pageIcons.general, label: "settings.tab.preferences" },
   { value: "appearance", icon: pageIcons.appearance, label: "settings.general.section.appearance" },
+  { value: "network", icon: pageIcons.network, label: "settings.tab.network" },
   { value: "notifications", icon: pageIcons.notifications, label: "settings.tab.notifications" },
   { value: "shortcuts", icon: pageIcons.shortcuts, label: "settings.tab.shortcuts" },
 ] as const
@@ -281,6 +283,9 @@ function RootSettings() {
       </SettingsPanel>
       <SettingsPanel value="appearance">
         <SettingsAppearance />
+      </SettingsPanel>
+      <SettingsPanel value="network">
+        <SettingsNetwork />
       </SettingsPanel>
       <SettingsPanel value="notifications">
         <SettingsNotifications />

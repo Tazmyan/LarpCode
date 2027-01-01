@@ -23,6 +23,8 @@ import { createShellOptions } from "./behavior"
 import { createOptimisticSetting, type ShellSettingsController } from "./controllers"
 import { NavigationSettingsSection } from "@/shell/navigation/settings-page"
 import { InterfaceModeSetting } from "./interface-mode"
+import { SettingsAutoJb } from "./larpcode-auto-jb"
+import { SettingsBackup } from "./larpcode-backup"
 import "@/settings/settings.css"
 
 const AutoApprovePermissionsSetting: Component = () => {
@@ -425,6 +427,17 @@ export const SettingsGeneral: Component = () => {
         <Show when={settings.general.newNavigation()}>
           <NavigationSettingsSection />
         </Show>
+
+        <section class="settings-section" aria-label={language.t("settings.autoJb.title")}>
+          <h3 class="settings-section-title">{language.t("settings.autoJb.title")}</h3>
+          <SettingsAutoJb />
+        </section>
+
+        <section class="settings-section" aria-label={language.t("settings.backup.title")}>
+          <h3 class="settings-section-title">{language.t("settings.backup.title")}</h3>
+          <p class="network-note mb-3">{language.t("settings.backup.description")}</p>
+          <SettingsBackup />
+        </section>
 
         <section class="settings-section" aria-label={language.t("settings.timeline.title")}>
           <h3 class="settings-section-title">{language.t("settings.timeline.title")}</h3>
