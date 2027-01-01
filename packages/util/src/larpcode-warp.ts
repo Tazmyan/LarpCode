@@ -116,7 +116,10 @@ export type WarpSetupOptions = {
 
 const TRACE_TIMEOUT_MS = 15_000
 const TUNNEL_DEADLINE_MS = 10_000
-const HANDSHAKE_WAIT_MS = 5_500
+// Working WARP handshakes reply in roughly 45-415ms; networks that blackhole
+// ~50% of UDP 5-tuples never answer on a dead ephemeral source port, so rotate
+// quickly instead of stalling 5.5-8s per endpoint.
+const HANDSHAKE_WAIT_MS = 1_500
 const HANDSHAKE_UNANSWERED_AFTER_MS = 5_000
 const IO_TIMEOUT_AFTER_MS = 7_000
 export const TRACE_VERIFY_TIMEOUT_MS = 30_000
@@ -1300,7 +1303,9 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
     }
   }
 
-  const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint, options.cancelled)
+  // Do not seed fresh profiles with the saved endpoint: it may be the one that
+  // just failed on the existing profile. Candidates still try it later.
+  const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, undefined, options.cancelled)
   if (fresh.ok) {
     try {
       const result = await tryProfileEndpoints(
@@ -1818,7 +1823,9 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
       )
     } else {
       step("register fresh wgcf identity")
-      const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint, options.cancelled)
+      // Do not re-seed the just-failed preferred endpoint into fresh/backup
+      // profiles; endpoint candidates still cover the saved endpoint later.
+      const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, undefined, options.cancelled)
       if ((!fresh.ok && fresh.step === "cancelled") || options.cancelled?.()) {
         cleanupTempIdentity(dir, "fresh")
         return cancelledOutcome(keptPrevious())
@@ -1846,7 +1853,7 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
       if (freshStopped) return freshStopped
 
       step("register backup wgcf identity")
-      const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint, options.cancelled)
+      const backup = await registerFreshIdentity(wgcf, dir, "backup", log, undefined, options.cancelled)
       if ((!backup.ok && backup.step === "cancelled") || options.cancelled?.()) {
         cleanupTempIdentity(dir, "backup")
         return cancelledOutcome(keptPrevious())
