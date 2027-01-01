@@ -3,7 +3,7 @@ import { ServerConnection } from "./registry"
 import { serverContext } from "./current-context"
 import { useGlobal } from "./runtime"
 
-export { useData, useServer } from "./current-context"
+export { useData, useServer, tryUseServer } from "./current-context"
 
 // Keyed by controller: while the server rejects our credentials the children unmount and `signedOut` shows instead,
 // and they mount again with the controller its new credentials start.
