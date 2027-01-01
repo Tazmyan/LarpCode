@@ -51,6 +51,8 @@ export type TorSetupOptions = {
   readonly owner?: string
   readonly log?: (line: string) => void
   readonly onInstalling?: (info: { id: string; name: string; version: string } | undefined) => void
+  /** Abort a startup whose operation was superseded or stopped. */
+  readonly cancelled?: () => boolean
   readonly readyTimeoutMs?: number
   readonly skipDependencies?: boolean
   /** Bridge lines override; defaults to the `torBridges` setting. */
@@ -857,8 +859,9 @@ export function dropTorTunnels(httpPort?: number): void {
   }
 }
 
-async function waitForPort(port: number, deadline: number): Promise<boolean> {
+async function waitForPort(port: number, deadline: number, cancelled?: () => boolean): Promise<boolean> {
   while (Date.now() < deadline) {
+    if (cancelled?.()) return false
     try {
       const socket = await connectOnce(port, 1_000)
       socket.destroy()
@@ -868,6 +871,30 @@ async function waitForPort(port: number, deadline: number): Promise<boolean> {
     }
   }
   return false
+}
+
+const CANCELLED = Symbol("cancelled")
+
+/** Stop awaiting a long probe once the caller has cancelled its setup. */
+async function unlessCancelled<T>(
+  promise: Promise<T>,
+  cancelled: () => boolean,
+): Promise<T | typeof CANCELLED> {
+  if (cancelled()) return CANCELLED
+  let timer: ReturnType<typeof setInterval> | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<typeof CANCELLED>((resolve) => {
+        timer = setInterval(() => {
+          if (cancelled()) resolve(CANCELLED)
+        }, 100)
+        ;(timer as unknown as { unref?: () => void }).unref?.()
+      }),
+    ])
+  } finally {
+    if (timer) clearInterval(timer)
+  }
 }
 
 function resolveBridgePlugins(
@@ -984,7 +1011,10 @@ async function tryReuseWarmTor(options: {
   transportPlugins: Readonly<Record<string, string>>
   geo: { geoip?: string; geoip6?: string }
   log: (line: string) => void
+  cancelled?: () => boolean
 }): Promise<TorSetupResult | undefined> {
+  const cancelled = options.cancelled ?? (() => false)
+  if (cancelled()) return undefined
   const record = readPidRecord(options.pidFile)
   if (!record || record.childPid <= 0 || !isPidAlive(record.childPid)) return undefined
   let existingTorrc: string
@@ -1007,10 +1037,12 @@ async function tryReuseWarmTor(options: {
   if (existingTorrc !== expected) return undefined
   const cookiePath = join(options.tordata, "control_auth_cookie")
   if (!existsSync(cookiePath)) return undefined
-  if (!(await waitForPort(socksPort, Date.now() + 1_500))) return undefined
-  if (!(await waitForPort(controlPort, Date.now() + 700))) return undefined
-  const proof = await probeTorExit(socksPort, 10_000)
-  if (!proof.ok) return undefined
+  if (!(await waitForPort(socksPort, Date.now() + 1_500, cancelled))) return undefined
+  if (cancelled()) return undefined
+  if (!(await waitForPort(controlPort, Date.now() + 700, cancelled))) return undefined
+  if (cancelled()) return undefined
+  const proof = await unlessCancelled(probeTorExit(socksPort, 10_000), cancelled)
+  if (proof === CANCELLED || cancelled() || !proof.ok) return undefined
   let bridge = bridges.get(options.owner)
   if (!bridge || bridge.socksPort !== socksPort || !bridge.server.listening) {
     try {
@@ -1041,6 +1073,9 @@ async function tryReuseWarmTor(options: {
 export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupResult> {
   const log = (line: string) => logLine(options, line)
   const owner = options.owner ?? "default"
+  const cancelled = () => options.cancelled?.() === true
+  const cancelledResult: TorSetupResult = { ok: false, step: "cancelled", error: "Tor setup was cancelled" }
+  if (cancelled()) return cancelledResult
   const dir = torStateDir(options.owner)
   mkdirSync(dir, { recursive: true })
   const pidFile = join(dir, "tor.pid")
@@ -1054,6 +1089,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
     options.onInstalling?.({ id: "tor", name: "Tor Expert Bundle", version: TOR_VERSION })
     try {
       const installed = await installDependency("tor")
+      if (cancelled()) return cancelledResult
       if (!installed.ok) return { ok: false, step: "install-tor", error: installed.error }
       binary = installed.path
     } finally {
@@ -1065,6 +1101,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
   if (!options.skipDependencies) {
     const transports = [...new Set(bridges.map((line) => line.split(/\s+/)[0] ?? "").filter(Boolean))]
     for (const transport of transports) {
+      if (cancelled()) return cancelledResult
       if (findTorTransportBinary(transport)) continue
       const assetID = torTransportAssetID(transport)
       if (!assetID) continue
@@ -1072,12 +1109,14 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
       options.onInstalling?.({ id: assetID, name: asset?.name ?? assetID, version: asset?.version ?? "" })
       try {
         const installed = await installDependency(assetID)
+        if (cancelled()) return cancelledResult
         if (!installed.ok) return { ok: false, step: `install-${assetID}`, error: installed.error }
       } finally {
         options.onInstalling?.(undefined)
       }
     }
   }
+  if (cancelled()) return cancelledResult
   const resolvedPlugins = resolveBridgePlugins(bridges)
   if (!resolvedPlugins.ok) return { ok: false, step: "bridges", error: resolvedPlugins.error }
   const transportPlugins = resolvedPlugins.plugins
@@ -1097,12 +1136,16 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
     transportPlugins,
     geo,
     log,
+    cancelled,
   })
+  if (cancelled()) return cancelledResult
   if (warm) return warm
 
   cleanupStalePid(pidFile, dir)
   await stopSupervisedPid(pidFile)
+  if (cancelled()) return cancelledResult
   await closeBridge(owner)
+  if (cancelled()) return cancelledResult
 
   let socksPort = 0
   let controlPort = 0
@@ -1112,6 +1155,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
     while (controlPort === socksPort) controlPort = await pickFreePort()
     break
   }
+  if (cancelled()) return cancelledResult
   if (!socksPort || !controlPort) return { ok: false, step: "ports", error: "Could not allocate Tor loopback ports" }
   mkdirSync(tordata, { recursive: true })
   writeFileSync(
@@ -1143,6 +1187,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
       ...(tail.length > 0 ? { logTail: tail } : {}),
     }
   }
+  if (cancelled()) return cancelledResult
   const spec: SupervisorSpec = {
     kind: "tor",
     binary: binary!,
@@ -1165,6 +1210,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
   let booted = false
   let seenChild = false
   while (Date.now() < deadline) {
+    if (cancelled()) return cancelledResult
     try {
       const content = readFileSync(logPath, "utf8")
       if (content.includes("Bootstrapped 100%")) {
@@ -1172,6 +1218,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
         break
       }
       if (/Failed to parse\/validate config/i.test(content)) {
+        if (cancelled()) return cancelledResult
         await stopSupervisedPid(pidFile)
         return { ok: false, step: "config", error: "Tor config parse failed" }
       }
@@ -1182,6 +1229,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
     if (record && record.childPid > 0) {
       seenChild = true
       if (!isPidAlive(record.childPid)) {
+        if (cancelled()) return cancelledResult
         const tail = tailLogLines(logPath, 5)
         await stopSupervisedPid(pidFile)
         return {
@@ -1192,6 +1240,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
         }
       }
     } else if (seenChild) {
+      if (cancelled()) return cancelledResult
       const tail = tailLogLines(logPath, 5)
       await stopSupervisedPid(pidFile)
       return {
@@ -1202,8 +1251,11 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
       }
     }
     await sleep(400)
+    if (cancelled()) return cancelledResult
   }
+  if (cancelled()) return cancelledResult
   if (!booted) {
+    if (cancelled()) return cancelledResult
     const tail = tailLogLines(logPath, 5)
     await stopSupervisedPid(pidFile)
     removePidFile(pidFile)
@@ -1218,20 +1270,24 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
   // Wait for the SOCKS listener and retry the exit proof until the deadline.
   // A single transient refusal right after bootstrap must not fail setup, but
   // a dead daemon must stop immediately instead of masquerading as ready.
-  if (!(await waitForPort(socksPort, Math.min(deadline, Date.now() + 10_000)))) {
+  if (!(await waitForPort(socksPort, Math.min(deadline, Date.now() + 10_000), cancelled))) {
+    if (cancelled()) return cancelledResult
     const tail = tailLogLines(logPath, 5)
     await stopSupervisedPid(pidFile)
     removePidFile(pidFile)
     return { ok: false, step: "proof", error: "Tor proof failed: socks5 connect timeout", logTail: tail }
   }
+  if (cancelled()) return cancelledResult
   let proof: { ok: true; ip: string } | { ok: false; error: string } = {
     ok: false,
     error: "Tor proof timed out",
   }
   let proofAttempts = 0
   while (Date.now() < deadline) {
+    if (cancelled()) return cancelledResult
     const record = readPidRecord(pidFile)
     if (!record || record.childPid <= 0 || !isPidAlive(record.childPid)) {
+      if (cancelled()) return cancelledResult
       const tail = tailLogLines(logPath, 5)
       await stopSupervisedPid(pidFile)
       removePidFile(pidFile)
@@ -1244,13 +1300,19 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
     }
     proofAttempts += 1
     const remaining = Math.max(500, Math.min(15_000, deadline - Date.now()))
-    proof = await probeTorExit(socksPort, remaining)
+    const probed = await unlessCancelled(probeTorExit(socksPort, remaining), cancelled)
+    if (probed === CANCELLED) return cancelledResult
+    proof = probed
+    if (cancelled()) return cancelledResult
     if (proof.ok) break
     log(`[tor] proof attempt=${proofAttempts} failed: ${proof.error}`)
     if (Date.now() >= deadline) break
     await sleep(400)
+    if (cancelled()) return cancelledResult
   }
+  if (cancelled()) return cancelledResult
   if (!proof.ok) {
+    if (cancelled()) return cancelledResult
     const tail = tailLogLines(logPath, 5)
     await stopSupervisedPid(pidFile)
     removePidFile(pidFile)
@@ -1261,6 +1323,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
   try {
     bridge = await startTorBridge(owner, socksPort)
   } catch (error) {
+    if (cancelled()) return cancelledResult
     const tail = tailLogLines(logPath, 5)
     await stopSupervisedPid(pidFile)
     removePidFile(pidFile)
@@ -1271,6 +1334,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
       logTail: tail,
     }
   }
+  if (cancelled()) return cancelledResult
   log(`[tor] ready ip=${proof.ip} bridge=${bridge.url}`)
   return {
     ok: true,

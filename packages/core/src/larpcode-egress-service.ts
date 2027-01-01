@@ -598,18 +598,20 @@ function enqueuePreempting<T>(task: (token: OperationToken) => Promise<T>, skipp
     () => undefined,
     () => undefined,
   )
-  return settled
+  return Promise.race([settled, token.cancelledPromise.then(() => skipped())])
 }
 
 function isCancelled(token: OperationToken): boolean {
   return token.cancelled || token.preempt !== preemptGeneration
 }
 
+const CANCELLED_REASON = "because egress mode changed or the tunnel was stopped."
+
 function cancelledOperation(mode: EgressMode): EgressOperationResult {
   return {
     ok: false,
     state: getEgressState(),
-    error: `mode: ${badge(mode)} operation was cancelled because egress switched to Direct.`,
+    error: `mode: ${badge(mode)} operation was cancelled ${CANCELLED_REASON}`,
   }
 }
 
@@ -1089,6 +1091,7 @@ async function applyModeLocked(
               step: info ? `Installing ${info.name} ${info.version}` : current.step,
             }))
           },
+          cancelled: () => isCancelled(token),
         })
         if (isCancelled(token) || (!torRes.ok && torRes.step === "cancelled")) {
           await cleanupCancelled()
@@ -1164,9 +1167,22 @@ async function applyModeLocked(
           step: info ? `Installing ${info.name} ${info.version}` : current.step,
         }))
       },
+      cancelled: () => isCancelled(token),
     })
     if (isCancelled(token)) {
-      if (supersededTunnelCleanup(token)) return cancelledOperation("tor")
+      // A newer WARP operation never uses Tor, so a late Tor child from this
+      // cancelled startup must still be stopped. Newer Tor/Hybrid operations
+      // own Tor themselves and clean up or reuse it.
+      if (supersededTunnelCleanup(token)) {
+        if (getEgressSnapshot().mode === "warp") {
+          try {
+            await operations.stopTor(egressOwner())
+          } catch {
+            /* cancelled startup cleanup is best effort */
+          }
+        }
+        return cancelledOperation("tor")
+      }
       try {
         await operations.stopTor(egressOwner())
       } catch {
@@ -1210,7 +1226,16 @@ async function applyModeLocked(
     return { ok: true, state: getEgressState() }
   } catch (error) {
     if (isCancelled(token)) {
-      if (supersededTunnelCleanup(token)) return cancelledOperation("tor")
+      if (supersededTunnelCleanup(token)) {
+        if (getEgressSnapshot().mode === "warp") {
+          try {
+            await operations.stopTor(egressOwner())
+          } catch {
+            /* cancelled startup cleanup is best effort */
+          }
+        }
+        return cancelledOperation("tor")
+      }
       // A thrown cancelled startup can still own a partial child; stop it
       // unless a newer tunnel request has taken over.
       try {
@@ -1776,7 +1801,11 @@ export async function applyEgressMode(
       return failedOperation(mode, "apply", errorMessage(error), historyFields(getEgressSnapshot()))
     }
   }
-  if (mode === "direct") {
+  // Same-mode non-Direct calls keep their old serialized behavior (a ready
+  // mode is a no-op behind any in-flight rotation). Real mode switches,
+  // forced restarts, and Direct preempt and cancel the current operation.
+  const current = getEgressSnapshot()
+  if (mode === "direct" || options.force || current.mode !== mode) {
     return enqueuePreempting(task, () => cancelledOperation(mode))
   }
   return enqueue(task, () => cancelledOperation(mode))
@@ -2267,7 +2296,7 @@ export async function rotateEgress(
     return rotationFailure(
       mode,
       "cancelled",
-      "Rotation was cancelled because egress switched to Direct.",
+      `Rotation was cancelled ${CANCELLED_REASON}`,
       current,
       steps,
     )
@@ -2475,7 +2504,7 @@ export async function rotateEgress(
             return rotationFailure(
               "hybrid",
               "cancelled",
-              "Hybrid rotation was cancelled because egress switched to Direct.",
+              `Hybrid rotation was cancelled ${CANCELLED_REASON}`,
               current,
               subSteps,
               { ip_before: outcome.ip_before },
@@ -2526,7 +2555,7 @@ export async function rotateEgress(
           return rotationFailure(
             "hybrid",
             "cancelled",
-            "Hybrid rotation was cancelled because egress switched to Direct.",
+            `Hybrid rotation was cancelled ${CANCELLED_REASON}`,
             current,
             subSteps,
             { ip_before: outcome.ip_before },
@@ -2549,7 +2578,7 @@ export async function rotateEgress(
         return rotationFailure(
           "hybrid",
           "cancelled",
-          "Hybrid rotation was cancelled because egress switched to Direct.",
+          `Hybrid rotation was cancelled ${CANCELLED_REASON}`,
           current,
           subSteps,
         )
@@ -2686,7 +2715,7 @@ export async function rotateEgress(
         return rotationFailure(
           "warp",
           "cancelled",
-          "WARP rotation was cancelled because egress switched to Direct.",
+          `WARP rotation was cancelled ${CANCELLED_REASON}`,
           current,
           [...steps, ...outcome.steps],
           { ip_before: outcome.ip_before },

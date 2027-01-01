@@ -1,4 +1,4 @@
-import { createEffect, createMemo, onCleanup } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import type { PublicEgressState } from "@opencode/util/larpcode-egress-state"
 import { useLanguage } from "@/runtime/i18n/language"
@@ -99,6 +99,38 @@ export function LarpcodeEgressIndicator() {
     onCleanup(stop)
   })
 
+  const [stopPending, setStopPending] = createSignal(false)
+  const canStop = createMemo(() => {
+    const current = feed.state
+    if (current.status !== "ready" || current.snapshot.mode === "direct") return false
+    return (
+      current.snapshot.phase === "starting" ||
+      current.snapshot.phase === "rotating" ||
+      current.snapshot.phase === "stopping"
+    )
+  })
+
+  const stopTunnel = async () => {
+    const current = target()
+    if (!current || stopPending()) return
+    setStopPending(true)
+    const headers = current.http.password
+      ? { authorization: `Basic ${authTokenFromCredentials({ password: current.http.password })}` }
+      : undefined
+    try {
+      const response = await fetch(new URL("/_larpcode/egress/stop", current.http.url), {
+        method: "POST",
+        headers,
+      })
+      const body = (await response.json().catch(() => ({}))) as { ok?: boolean; state?: unknown }
+      if (isPublicEgressState(body.state)) apply({ status: "ready", snapshot: body.state })
+    } catch {
+      // Keep the last known state; the server's next event will reconcile it.
+    } finally {
+      setStopPending(false)
+    }
+  }
+
   const view = createMemo(() => indicatorView(feed.state))
   const tooltip = createMemo(() => {
     const base = t("shell.network.open")
@@ -113,18 +145,33 @@ export function LarpcodeEgressIndicator() {
   })
 
   return (
-    <button
-      type="button"
-      class="larpcode-egress-indicator"
-      data-tone={view().tone}
-      data-state={view().state}
-      data-action="titlebar-network"
-      aria-label={t(view().key, view().params)}
-      title={tooltip()}
-      onClick={() => showNetwork()}
-    >
-      <span class="larpcode-egress-indicator-dot" aria-hidden="true" />
-      <span class="larpcode-egress-indicator-label">{t(view().key, view().params)}</span>
-    </button>
+    <div class="larpcode-egress-indicator-group">
+      <button
+        type="button"
+        class="larpcode-egress-indicator"
+        data-tone={view().tone}
+        data-state={view().state}
+        data-action="titlebar-network"
+        aria-label={t(view().key, view().params)}
+        title={tooltip()}
+        onClick={() => showNetwork()}
+      >
+        <span class="larpcode-egress-indicator-dot" aria-hidden="true" />
+        <span class="larpcode-egress-indicator-label">{t(view().key, view().params)}</span>
+      </button>
+      <Show when={canStop()}>
+        <button
+          type="button"
+          class="larpcode-egress-stop"
+          data-action="titlebar-network-stop"
+          aria-label={t("shell.network.stop")}
+          title={t("shell.network.stop")}
+          disabled={stopPending()}
+          onClick={() => void stopTunnel()}
+        >
+          {t("shell.network.stop")}
+        </button>
+      </Show>
+    </div>
   )
 }

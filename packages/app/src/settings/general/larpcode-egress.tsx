@@ -25,6 +25,7 @@ import {
   isBusy,
   lastRotationView,
   noticeOf,
+  pendingAction,
   readinessFixAction,
   rotationHistoryView,
   rotationView,
@@ -691,7 +692,11 @@ export function SettingsNetwork() {
 
   const act = async (action: NetworkAction, mode?: NetworkMode) => {
     const current = target()
-    if (!current || isBusy(page.machine) || (action === "mode" && !mode)) return
+    if (!current || (action === "mode" && !mode)) return
+    if (action === "stop" && pendingAction(page.machine) === "stop") return
+    // Switching modes and stopping preempt the server's in-flight operation,
+    // so they stay available while another action is pending.
+    if (isBusy(page.machine) && action !== "mode" && action !== "stop") return
     const attempt = ++attemptID
     dispatch({ type: "begin", action, target: mode, attempt })
 
@@ -1046,7 +1051,6 @@ export function SettingsNetwork() {
                     class="network-mode"
                     data-active={active() ? "" : undefined}
                     data-action={`settings-network-mode-${mode.mode}`}
-                    disabled={busy()}
                     onClick={() => void act("mode", mode.mode)}
                   >
                     <span class="network-mode-head">
@@ -1218,6 +1222,8 @@ export function SettingsNetwork() {
             const installing = () => current().installing
             const failed = () => current().phase === "failed"
             const ready = () => current().phase === "ready" || current().phase === "active"
+            const inFlight = () =>
+              current().phase === "starting" || current().phase === "rotating" || current().phase === "stopping"
             return (
               <>
                 <section class="settings-section" aria-label={t("settings.network.status.title")}>
@@ -1329,21 +1335,34 @@ export function SettingsNetwork() {
                       <Show
                         when={ready()}
                         fallback={
-                          <Button
-                            variant="outline"
-                            size="small"
-                            disabled={busy() || current().installing !== undefined}
-                            data-action="settings-network-setup"
-                            onClick={() => void act("setup")}
-                          >
-                            {failed()
-                              ? t("settings.network.action.retry")
-                              : missingDependency(current().mode)
-                                ? t("settings.network.action.installDependencies")
-                                : current().mode === "tor"
-                                  ? t("settings.network.action.enable")
-                                  : t("settings.network.action.setup")}
-                          </Button>
+                          <>
+                            <Button
+                              variant="outline"
+                              size="small"
+                              disabled={busy() || inFlight() || current().installing !== undefined}
+                              data-action="settings-network-setup"
+                              onClick={() => void act("setup")}
+                            >
+                              {failed()
+                                ? t("settings.network.action.retry")
+                                : missingDependency(current().mode)
+                                  ? t("settings.network.action.installDependencies")
+                                  : current().mode === "tor"
+                                    ? t("settings.network.action.enable")
+                                    : t("settings.network.action.setup")}
+                            </Button>
+                            <Show when={inFlight()}>
+                              <Button
+                                variant="ghost-danger"
+                                size="small"
+                                disabled={pendingAction(page.machine) === "stop"}
+                                data-action="settings-network-stop"
+                                onClick={() => void act("stop")}
+                              >
+                                {t("settings.network.action.stop")}
+                              </Button>
+                            </Show>
+                          </>
                         }
                       >
                         <Button
@@ -1375,7 +1394,7 @@ export function SettingsNetwork() {
                         <Button
                           variant="ghost-danger"
                           size="small"
-                          disabled={busy()}
+                          disabled={pendingAction(page.machine) === "stop"}
                           data-action="settings-network-stop"
                           onClick={() => void act("stop")}
                         >

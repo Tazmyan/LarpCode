@@ -3,6 +3,15 @@
    unavailable, danger for failure. The label truncates so the indicator can
    shrink without pushing the titlebar actions out. */
 
+.larpcode-egress-indicator-group {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 4px;
+}
+
 .larpcode-egress-indicator {
   position: relative;
   display: inline-flex;
@@ -76,4 +85,41 @@
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.larpcode-egress-stop {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  height: 26px;
+  flex-shrink: 0;
+  align-items: center;
+  border: 1px solid color-mix(in oklch, var(--kit-danger) 45%, var(--kit-border-base));
+  border-radius: var(--kit-radius-sm);
+  padding: 0 8px;
+  background: var(--kit-bg-subtle);
+  color: var(--kit-danger);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: var(--line-height-compact);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease-out,
+    border-color 140ms ease-out,
+    color 140ms ease-out;
+}
+
+.larpcode-egress-stop:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--kit-danger) 12%, var(--kit-bg-subtle));
+}
+
+.larpcode-egress-stop:focus-visible {
+  outline: 2px solid var(--kit-accent);
+  outline-offset: 1px;
+}
+
+.larpcode-egress-stop:disabled {
+  opacity: 0.55;
+  cursor: default;
 }

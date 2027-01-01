@@ -496,6 +496,7 @@ export const LARPCODE_COPY = {
   "shell.about.title": "About LarpCode",
   "shell.about.console": "OpenCode Console",
   "shell.network.open": "Network settings",
+  "shell.network.stop": "Stop",
   "shell.network.tooltip.phase": "Phase: {{phase}}",
   "shell.network.tooltip.step": "Step: {{step}}",
   "shell.network.tooltip.exitIp": "Exit IP: {{ip}}",
