@@ -39,14 +39,15 @@ LarpCode comes in two shapes. Choose one:
 | 🪟 Windows                       |     ✅      | ✅  | `LarpCode-Setup.exe`, or the PowerShell CLI installer                                             |
 | 🐧 Linux x64 / ARM64             |     ✅      | ✅  | Desktop: AppImage / `.deb` / `.rpm` (see below); CLI: one-line `install-cli.sh`                   |
 | 🏹 Arch Linux / ARM              |     ✅      | ✅  | Desktop: AppImage / `.deb` / `.rpm`; CLI: `install-cli.sh`, or a native pacman package (PKGBUILD) |
-| 🍎 macOS (Apple Silicon / Intel) |     ✅      | ✅  | Desktop: `.app` tarball (see below); CLI: build from source                                       |
-| 🐳 Docker                        |      —      | ✅  | Dockerfile in `packaging/docker`                                                              |
+| 🍎 macOS (Apple Silicon / Intel) |     ✅      | ✅  | Desktop: `.app` tarball; CLI: one-line `install-cli.sh`                                           |
+| 🐳 Docker                        |      —      | ✅  | Prebuilt multi-arch image on GHCR, or the Dockerfile in `packaging/docker`                         |
 
-Desktop builds for Linux and macOS are produced by the
-[Desktop workflow](./.github/workflows/desktop.yml) as unsigned artifacts for
-review. They are not yet attached to official releases or signed/notarized —
-the published Windows installer remains the supported desktop download until
-maintainers opt in to signing and publishing.
+Tagged releases publish the unsigned Linux and macOS desktop packages alongside
+the Windows installer and all standalone CLIs. Linux and macOS desktop builds
+are still unsigned/notarized only when maintainers opt in to signing, so macOS
+may warn on first launch. Linux and macOS builds from the
+[Desktop workflow](./.github/workflows/desktop.yml) are unsigned review
+artifacts of the same packages.
 
 - **Desktop app**: the full graphical app plus the `larpcode` terminal command.
   On Linux it shares sessions, settings and providers with the standalone CLI
@@ -63,22 +64,24 @@ Download the latest build for your platform:
 - **Windows**: latest `LarpCode-Setup.exe` from
   [Releases](https://github.com/Tazmyan/LarpCode/releases), run the installer
   and launch **LarpCode** from the Start Menu or desktop.
-- **Linux (x64 / ARM64, including Arch Linux ARM)**: get the AppImage, `.deb`
-  or `.rpm` from the [Desktop workflow](./.github/workflows/desktop.yml)
-  artifacts (unsigned, for review), or build from source (see
+- **Linux (x64 / ARM64, including Arch Linux ARM)**: get
+  `larpcode-desktop-linux-x64.AppImage` / `.deb` / `.rpm` (or the `linux-arm64`
+  variants) from [Releases](https://github.com/Tazmyan/LarpCode/releases)
+  (unsigned), or build from source (see
   [Build from source](#-build-from-source)). On Linux the desktop app uses the
   same XDG roots as the standalone CLI, so sessions, providers, settings and
   the background service are shared — if `larpcode serve` is already running,
   the desktop adopts it instead of starting a second server.
-- **macOS (Apple Silicon / Intel)**: get the `.app` tarball from the
-  [Desktop workflow](./.github/workflows/desktop.yml) artifacts (unsigned for
-  now; macOS may warn on first launch until builds are signed and notarized),
-  or build from source.
+- **macOS (Apple Silicon / Intel)**: get the unsigned
+  `larpcode-desktop-mac-arm64.app.tar` or `larpcode-desktop-mac-x64.app.tar`
+  from [Releases](https://github.com/Tazmyan/LarpCode/releases), unpack the
+  `.app`, and move it to Applications (macOS may warn on first launch until
+  builds are signed and notarized), or build from source.
 
-The installer also adds the bundled `larpcode` command to your user `PATH`, so
-you can open a terminal and start the TUI in any folder.
+The Windows installer also adds the bundled `larpcode` command to your user
+`PATH`, so you can open a terminal and start the TUI in any folder.
 
-The current build is for **Windows 10 and 11 (64-bit)**.
+The Windows installer build is for **Windows 10 and 11 (64-bit)**.
 
 > [!WARNING]
 > The installer is not code-signed, so Windows SmartScreen may show a warning.
@@ -86,7 +89,7 @@ The current build is for **Windows 10 and 11 (64-bit)**.
 > above (`More info` → `Run anyway`). Release files also include a
 > `SHA256SUMS` file if you want to verify your download.
 
-### 🐧 CLI only (Linux, including Arch)
+### 🐧 CLI only (Linux and macOS, including Arch)
 
 Run:
 
@@ -94,14 +97,15 @@ Run:
 curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh
 ```
 
-The script detects your architecture (`x86_64` or `aarch64`), downloads the
-matching `larpcode-linux-x64` or `larpcode-linux-arm64` from the official
-Releases page, verifies its SHA-256 checksum against `cli.json`, and installs
-it to `~/.local/bin/larpcode`. Make sure `~/.local/bin` is on your `PATH`, then
-run `larpcode --help` or just `larpcode` to start the TUI in the current
-folder. The published binaries are glibc builds for x86_64 and aarch64, which
-cover Arch Linux, Arch Linux ARM, and most other distributions; musl-based
-systems and 32-bit ARM are not supported yet.
+The script detects your OS and architecture, downloads the matching
+`larpcode-linux-x64`, `larpcode-linux-arm64`, `larpcode-mac-x64` or
+`larpcode-mac-arm64` from the official Releases page, verifies its SHA-256
+checksum against `cli.json`, and installs it to `~/.local/bin/larpcode`. Make
+sure `~/.local/bin` is on your `PATH`, then run `larpcode --help` or just
+`larpcode` to start the TUI in the current folder. The published Linux binaries
+are glibc builds for x86_64 and aarch64, which cover Arch Linux, Arch Linux
+ARM, and most other distributions; musl-based systems and 32-bit ARM are not
+supported yet.
 
 On Arch you can instead build a native pacman package from a checkout:
 
@@ -122,7 +126,7 @@ makepkg -si
 > `install-cli.sh` binary does not bundle them and uses managed or system
 > copies instead.
 
-Install a specific CLI version on Linux:
+Install a specific CLI version on Linux or macOS:
 
 ```bash
 curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh -s -- --version 1.2.0
@@ -130,9 +134,22 @@ curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-
 
 ### 🐳 Docker (Linux x64 / ARM64)
 
+Each published GitHub release also publishes a multi-arch image to GHCR
+(`linux/amd64` and `linux/arm64`), pinned to the release version and updated
+under `latest`:
+
+```bash
+docker pull ghcr.io/tazmyan/larpcode:v1.2.0
+docker run -it --rm \
+  -v "$PWD:/workspace" \
+  -v larpcode-data:/root/.local/share/opencode \
+  ghcr.io/tazmyan/larpcode:v1.2.0
+```
+
 Build the CLI image from the [Dockerfile](./packaging/docker/Dockerfile) in
 this repository, or use the host-side `install-docker.sh` helper which builds
-the image and creates a persistent `larpcode` command in `~/.local/bin`:
+the image from source and creates a persistent `larpcode` command in
+`~/.local/bin`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Tazmyan/LarpCode/main/install-docker.sh | bash -s -- --yes --no-start
@@ -208,12 +225,13 @@ $install = irm https://github.com/Tazmyan/LarpCode/releases/latest/download/inst
 
 ## 🔄 Updates
 
-- **Desktop app** — checks the public LarpCode release feed and offers updates
-  inside the app. Your sessions and settings are kept.
+- **Desktop app (Windows)** — checks the public LarpCode release feed and
+  offers updates inside the app. Your sessions and settings are kept. Linux
+  and macOS desktop users update by installing the new release package.
 - **CLI only** — `larpcode upgrade` checks the same release feed, downloads the
   matching binary for your platform (`larpcode.exe` on Windows,
-  `larpcode-linux-x64` / `larpcode-linux-arm64` on Linux), verifies its
-  checksum, and replaces the CLI.
+  `larpcode-linux-x64` / `larpcode-linux-arm64` on Linux, `larpcode-mac-x64` /
+  `larpcode-mac-arm64` on macOS), verifies its checksum, and replaces the CLI.
   Open a new terminal afterward. A CLI installed from the Arch package is
   updated with pacman instead.
 - **CLI installed by the desktop app** — update through the desktop app. The
@@ -457,7 +475,7 @@ data of an OpenCode installation on the same machine.
 | 🔓  | **Auto JB**                  | Model-aware instruction profiles, remote catalog refresh on every server start, local drop-in sets, and your own custom sets, applied to every model request instead of the workspace `AGENTS.md`. |
 | 💾  | **Encrypted backup**         | Export and restore LarpCode settings, Auto JB sets, and local drop-ins as an encrypted `.lcbak` file, with pre-restore copies. |
 | 🧩  | **Full OpenCode experience** | Sessions, tools, plugins, projects, and the local agent runtime, with a LarpCode interface.                                                        |
-| 🪟  | **Desktop app (Windows / Linux / macOS)** | A normal installer or package, Start Menu / desktop shortcuts, and an in-app updater (Windows installer published today; Linux AppImage/.deb/.rpm and macOS `.app` built in CI, unsigned for review). |
+| 🪟  | **Desktop app (Windows / Linux / macOS)** | A normal installer or package and Start Menu / desktop shortcuts. Tagged releases publish the Windows installer, Linux AppImage/.deb/.rpm and macOS `.app` tarball; Linux/macOS builds are unsigned. |
 | 🐧  | **Native Linux / Arch CLI**  | Standalone glibc binary, checksum-verified installer, and a pacman package for Arch (x86_64 and aarch64 / Arch Linux ARM). |
 | 🔄  | **Fresh reset**              | Backs up local sessions, clears local usage data, rotates the local client identity, and can rotate your network egress when WARP or Tor is selected. |
 | 🧅  | **Network options**          | App-scoped WARP (all LarpCode traffic) or Tor (only opencode.ai), with Direct as the default. Other apps are unaffected.                               |
@@ -519,8 +537,9 @@ Arch users can package that build natively with `packaging/arch/PKGBUILD`
 (see the CLI section above). The same PKGBUILD builds on Arch Linux ARM
 (`aarch64`).
 
-Desktop packages for Linux and macOS (unsigned, for review) are built by the
-[Desktop workflow](./.github/workflows/desktop.yml) on GitHub Actions:
+Desktop packages for Linux and macOS (unsigned) are built by the
+[Desktop workflow](./.github/workflows/desktop.yml) and by tagged releases in
+`release.yml` on GitHub Actions:
 
 | Target | Runner | Output |
 | ------ | ------ | ------ |
@@ -540,9 +559,9 @@ bun run --cwd packages/desktop build
 bun run --cwd packages/desktop pack # writes dist/desktop/
 ```
 
-Publishing and signing/notarizing the Linux and macOS desktop artifacts is
-intentionally not wired into `release.yml` yet; maintainers can opt in once
-the workflow artifacts have been reviewed.
+The Linux and macOS desktop artifacts are published in tagged releases without
+signing; signing/notarization remains opt-in (the macOS build in `pack.ts`
+already signs and notarizes when credentials are configured).
 
 Upstream tracking lives in `.upstream-sync.json` and `VENDOR.md`; see
 [`VENDOR.md`](./VENDOR.md). Use `bun script/upstream-sync.ts status` or

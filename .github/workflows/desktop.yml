@@ -1,9 +1,10 @@
 name: desktop
 
 # Builds the Electron desktop app for Linux (x64 + ARM64, which covers Arch
-# Linux ARM) and macOS (Apple Silicon + Intel) as unsigned artifacts for
-# review. Release signing/notarization and publishing stay in release.yml
-# (Windows) until maintainers opt in; nothing here uploads to a release.
+# Linux ARM) and macOS (Apple Silicon + Intel) as unsigned workflow artifacts
+# for review. Tagged releases publish the same unsigned packages from
+# release.yml; signing/notarization is still opt-in. Nothing here uploads to a
+# release.
 
 on:
   push:
@@ -64,23 +65,26 @@ jobs:
           - label: linux-x64
             runner: ubuntu-latest
             target: linux-x64
+            baseline: --baseline
             output: dist/desktop/*.AppImage dist/desktop/*.deb dist/desktop/*.rpm
           - label: linux-arm64
             runner: ubuntu-24.04-arm
             target: linux-arm64
+            baseline: ""
             output: dist/desktop/*.AppImage dist/desktop/*.deb dist/desktop/*.rpm
           - label: darwin-arm64
             runner: macos-15
             target: darwin-arm64
+            baseline: ""
             output: dist/desktop/*.app.tar
           - label: darwin-x64
             runner: macos-15-intel
             target: darwin-x64
+            baseline: --baseline
             output: dist/desktop/*.app.tar
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       OPENCODE_CHANNEL: prod
-      OPENCODE_TARGET: ${{ matrix.target }}
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -117,12 +121,19 @@ jobs:
       - name: Build bundled CLI
         env:
           LARPCODE_DESKTOP_DISTRIBUTION: "1"
-        run: bun run packages/cli/script/build.ts --single --skip-install
+        # No OPENCODE_TARGET here: --single selects the host target and
+        # --baseline selects the *-baseline directory packages/desktop expects
+        # for x64.
+        run: bun run packages/cli/script/build.ts --single ${{ matrix.baseline }} --skip-install
 
       - name: Build desktop app
+        env:
+          OPENCODE_TARGET: ${{ matrix.target }}
         run: bun run --cwd packages/desktop build
 
       - name: Package desktop app (unsigned)
+        env:
+          OPENCODE_TARGET: ${{ matrix.target }}
         run: bun run --cwd packages/desktop pack
 
       - name: Upload desktop artifacts

@@ -1,0 +1,96 @@
+name: docker
+
+# Publishes the multi-arch CLI container image to GHCR after a draft release is
+# published. Building from the published tag means the Dockerfile can install
+# the release's install-cli.sh/cli.json, which do not exist while the release
+# is still a draft. workflow_dispatch can rebuild any already-published tag.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (for example v1.2.0)
+        required: true
+        type: string
+
+concurrency:
+  group: docker-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: publish GHCR image
+    if: github.repository == 'Tazmyan/LarpCode'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/tazmyan/larpcode
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "release tag must start with v: '$tag'" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.tag.outputs.tag }}
+
+      - name: Validate tag matches VERSION
+        id: version
+        shell: bash
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "VERSION must be semver-like, got '$version'" >&2
+            exit 1
+          fi
+          if [ "${{ steps.tag.outputs.tag }}" != "v$version" ]; then
+            echo "tag ${{ steps.tag.outputs.tag }} does not match VERSION v$version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.tag.outputs.tag }}
+            ${{ env.IMAGE }}:latest
+          build-args: |
+            LARPCODE_VERSION=${{ steps.version.outputs.version }}
+            LARPCODE_RELEASE_REPO=${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

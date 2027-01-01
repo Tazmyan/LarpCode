@@ -20,9 +20,8 @@ env:
 
 jobs:
   # Standalone CLI for Linux x64 and arm64 (glibc), which covers Arch Linux
-  # and Arch Linux ARM. The desktop app stays Windows-only; only the CLI is
-  # ported. This job runs first so the Windows job can fold the Linux
-  # binaries into cli.json and SHA256SUMS via script/release-assets.ts.
+  # and Arch Linux ARM. These jobs run before the Windows job so it can fold
+  # them into cli.json and SHA256SUMS via script/release-assets.ts.
   build-linux-cli:
     name: build-linux-cli (${{ matrix.arch }})
     if: github.repository == 'Tazmyan/LarpCode'
@@ -50,6 +49,7 @@ jobs:
           bun-version-file: package.json
 
       - name: Resolve version
+        id: version
         shell: bash
         run: |
           version="$(tr -d '[:space:]' < VERSION)"
@@ -61,6 +61,7 @@ jobs:
             echo "tag $GITHUB_REF_NAME does not match VERSION v$version" >&2
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "LARPCODE_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Install dependencies
@@ -76,7 +77,7 @@ jobs:
 
       - name: Build standalone Linux CLI
         env:
-          OPENCODE_VERSION: ${{ env.LARPCODE_VERSION }}
+          OPENCODE_VERSION: ${{ steps.version.outputs.version }}
           LARPCODE_CLI_DISTRIBUTION: "1"
         # --baseline (x64 only) targets pre-AVX2 x86_64 so the same binary
         # runs on older Arch installs, matching the Windows CLI build.
@@ -100,12 +101,208 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Standalone CLI for macOS x64 (baseline) and Apple Silicon. The Intel build
+  # uses -baseline to match the desktop's darwin-x64 CLI package.
+  build-mac-cli:
+    name: build-mac-cli (${{ matrix.arch }})
+    if: github.repository == 'Tazmyan/LarpCode'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: macos-15-intel
+            build_flags: --single --baseline
+            binary: packages/cli/dist-cli-darwin/cli-darwin-x64-baseline/bin/opencode
+          - arch: arm64
+            runner: macos-15
+            build_flags: --single
+            binary: packages/cli/dist-cli-darwin/cli-darwin-arm64/bin/opencode
+    timeout-minutes: 60
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "VERSION must be semver-like, got '$version'" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION v$version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "LARPCODE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Fetch installer dependencies (Tor, curl-impersonate, wireproxy, wgcf)
+        env:
+          TOR_EXPERT_URL: ${{ vars.TOR_EXPERT_URL }}
+          TOR_EXPERT_SHA256: ${{ vars.TOR_EXPERT_SHA256 }}
+          CURL_IMPERSONATE_URL: ${{ vars.CURL_IMPERSONATE_URL }}
+          CURL_IMPERSONATE_SHA256: ${{ vars.CURL_IMPERSONATE_SHA256 }}
+        run: bun run script/fetch-installer-deps.ts --target=darwin-${{ matrix.arch }}
+
+      - name: Build standalone macOS CLI
+        env:
+          OPENCODE_VERSION: ${{ steps.version.outputs.version }}
+          LARPCODE_CLI_DISTRIBUTION: "1"
+        run: bun run packages/cli/script/build.ts ${{ matrix.build_flags }} --skip-install --outdir=dist-cli-darwin
+
+      - name: Smoke test macOS CLI
+        shell: bash
+        run: |
+          binary="${{ matrix.binary }}"
+          test -x "$binary"
+          reported="$("$binary" --version)"
+          echo "$reported"
+          test "$reported" = "larpcode v$LARPCODE_VERSION"
+          "$binary" --help > /dev/null
+
+      - name: Upload macOS CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-cli-${{ matrix.arch }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # Unsigned Linux (AppImage/deb/rpm) and macOS (.app tarball) desktop packages.
+  # Mirrors .github/workflows/desktop.yml, with tag validation and the bundled
+  # CLI built for the directory name expected by packages/desktop.
+  build-desktop:
+    name: Desktop (${{ matrix.label }})
+    if: github.repository == 'Tazmyan/LarpCode'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            runner: ubuntu-latest
+            target: linux-x64
+            baseline: --baseline
+            cli: packages/cli/dist/cli-linux-x64-baseline/bin/opencode
+            output: dist/desktop/*.AppImage dist/desktop/*.deb dist/desktop/*.rpm
+          - label: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: linux-arm64
+            baseline: ""
+            cli: packages/cli/dist/cli-linux-arm64/bin/opencode
+            output: dist/desktop/*.AppImage dist/desktop/*.deb dist/desktop/*.rpm
+          - label: darwin-arm64
+            runner: macos-15
+            target: darwin-arm64
+            baseline: ""
+            cli: packages/cli/dist/cli-darwin-arm64/bin/opencode
+            output: dist/desktop/*.app.tar
+          - label: darwin-x64
+            runner: macos-15-intel
+            target: darwin-x64
+            baseline: --baseline
+            cli: packages/cli/dist/cli-darwin-x64-baseline/bin/opencode
+            output: dist/desktop/*.app.tar
+    timeout-minutes: 90
+    env:
+      OPENCODE_CHANNEL: prod
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "VERSION must be semver-like, got '$version'" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION v$version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "LARPCODE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "OPENCODE_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Fetch Electron runtime
+        run: bun run script/fetch-electron.ts
+
+      - name: Fetch installer dependencies (Tor, curl-impersonate, wireproxy, wgcf, usque)
+        env:
+          TOR_EXPERT_URL: ${{ vars.TOR_EXPERT_URL }}
+          TOR_EXPERT_SHA256: ${{ vars.TOR_EXPERT_SHA256 }}
+          CURL_IMPERSONATE_URL: ${{ vars.CURL_IMPERSONATE_URL }}
+          CURL_IMPERSONATE_SHA256: ${{ vars.CURL_IMPERSONATE_SHA256 }}
+        run: bun run script/fetch-installer-deps.ts --target=${{ matrix.target }}
+
+      - name: Build bundled CLI
+        env:
+          OPENCODE_VERSION: ${{ steps.version.outputs.version }}
+          LARPCODE_DESKTOP_DISTRIBUTION: "1"
+        # Deliberately no OPENCODE_TARGET here: --single selects the host
+        # target, and --baseline selects the *-baseline directory that
+        # packages/desktop expects for x64.
+        run: bun run packages/cli/script/build.ts --single ${{ matrix.baseline }} --skip-install
+
+      - name: Verify bundled CLI version
+        shell: bash
+        run: |
+          binary="${{ matrix.cli }}"
+          test -x "$binary"
+          reported="$("$binary" --version)"
+          echo "$reported"
+          test "$reported" = "larpcode v$LARPCODE_VERSION"
+          "$binary" --help > /dev/null
+
+      - name: Build desktop app
+        env:
+          OPENCODE_TARGET: ${{ matrix.target }}
+          OPENCODE_VERSION: ${{ steps.version.outputs.version }}
+        run: bun run --cwd packages/desktop build
+
+      - name: Package desktop app (unsigned)
+        env:
+          OPENCODE_TARGET: ${{ matrix.target }}
+          OPENCODE_VERSION: ${{ steps.version.outputs.version }}
+        run: bun run --cwd packages/desktop pack
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.label }}
+          path: ${{ matrix.output }}
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     name: build
-    needs: build-linux-cli
+    needs: [build-linux-cli, build-mac-cli, build-desktop]
     if: github.repository == 'Tazmyan/LarpCode'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -204,9 +401,47 @@ jobs:
           name: linux-cli-arm64
           path: packages/cli/dist-cli-linux/cli-linux-arm64/bin
 
+      - name: Download macOS CLI (arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-cli-arm64
+          path: packages/cli/dist-cli-darwin/cli-darwin-arm64/bin
+
+      - name: Download macOS CLI (x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-cli-x64
+          path: packages/cli/dist-cli-darwin/cli-darwin-x64-baseline/bin
+
+      - name: Download desktop (linux-x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-linux-x64
+          path: dist/desktop
+
+      - name: Download desktop (linux-arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-linux-arm64
+          path: dist/desktop
+
+      - name: Download desktop (darwin-arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-darwin-arm64
+          path: dist/desktop
+
+      - name: Download desktop (darwin-x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-darwin-x64
+          path: dist/desktop
+
       - name: Assemble release assets
         env:
           LARPCODE_REQUIRE_LINUX_CLI: "1"
+          LARPCODE_REQUIRE_MAC_CLI: "1"
+          LARPCODE_REQUIRE_DESKTOP: "1"
         run: bun run script/release-assets.ts
 
       - name: Upload release assets
@@ -249,6 +484,16 @@ jobs:
             dist/release/larpcode.exe
             dist/release/larpcode-linux-x64
             dist/release/larpcode-linux-arm64
+            dist/release/larpcode-mac-x64
+            dist/release/larpcode-mac-arm64
+            dist/release/larpcode-desktop-linux-x64.AppImage
+            dist/release/larpcode-desktop-linux-x64.deb
+            dist/release/larpcode-desktop-linux-x64.rpm
+            dist/release/larpcode-desktop-linux-arm64.AppImage
+            dist/release/larpcode-desktop-linux-arm64.deb
+            dist/release/larpcode-desktop-linux-arm64.rpm
+            dist/release/larpcode-desktop-mac-x64.app.tar
+            dist/release/larpcode-desktop-mac-arm64.app.tar
             dist/release/install-cli.ps1
             dist/release/install-cli.sh
             dist/release/cli.json

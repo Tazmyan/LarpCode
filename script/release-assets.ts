@@ -6,15 +6,24 @@
 //   packages/cli/dist-cli/cli-windows-x64-baseline/bin/opencode.exe
 //   packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode
 //   packages/cli/dist-cli-linux/cli-linux-arm64/bin/opencode
-//     (built by the Linux CLI jobs; required when
-//     LARPCODE_REQUIRE_LINUX_CLI=1, as in the release workflow)
+//   packages/cli/dist-cli-darwin/cli-darwin-x64-baseline/bin/opencode
+//   packages/cli/dist-cli-darwin/cli-darwin-arm64/bin/opencode
+//     (built by the Linux/macOS CLI jobs; required when
+//     LARPCODE_REQUIRE_LINUX_CLI=1 / LARPCODE_REQUIRE_MAC_CLI=1, as in the
+//     release workflow)
+//   dist/desktop/larpcode-desktop-linux-{x64,arm64}.{AppImage,deb,rpm}
+//   dist/desktop/larpcode-desktop-mac-{x64,arm64}.app.tar
+//     (required when LARPCODE_REQUIRE_DESKTOP=1, as in the release workflow)
 //   script/install-cli.ps1
 //   script/install-cli.sh
 //
 // Output: dist/release/
 //   LarpCode-Setup.exe
 //   larpcode.exe
-//   larpcode-linux-x64, larpcode-linux-arm64 (when the Linux CLIs were built)
+//   larpcode-linux-x64, larpcode-linux-arm64
+//   larpcode-mac-x64, larpcode-mac-arm64
+//   larpcode-desktop-linux-{x64,arm64}.{AppImage,deb,rpm}
+//   larpcode-desktop-mac-{x64,arm64}.app.tar
 //   install-cli.ps1
 //   install-cli.sh
 //   LarpCode-<version>-source.zip
@@ -48,21 +57,50 @@ const installer = "installer/dist/LarpCode-Setup.exe"
 const cli = "packages/cli/dist-cli/cli-windows-x64-baseline/bin/opencode.exe"
 // Keyed by `${process.platform}-${process.arch}`, which is what the
 // standalone updater and install-cli.sh look up, so `larpcode upgrade`
-// works on Linux (including Arch and Arch Linux ARM) with no client change.
-const linuxClis = [
+// works on Linux (including Arch and Arch Linux ARM) and macOS with no client
+// change.
+const standaloneClis = [
   {
     key: "linux-x64",
     source: "packages/cli/dist-cli-linux/cli-linux-x64-baseline/bin/opencode",
     name: "larpcode-linux-x64",
+    label: "Linux standalone CLI",
+    requiredEnv: "LARPCODE_REQUIRE_LINUX_CLI",
   },
   {
     key: "linux-arm64",
     source: "packages/cli/dist-cli-linux/cli-linux-arm64/bin/opencode",
     name: "larpcode-linux-arm64",
+    label: "Linux standalone CLI",
+    requiredEnv: "LARPCODE_REQUIRE_LINUX_CLI",
+  },
+  {
+    key: "darwin-x64",
+    source: "packages/cli/dist-cli-darwin/cli-darwin-x64-baseline/bin/opencode",
+    name: "larpcode-mac-x64",
+    label: "macOS standalone CLI",
+    requiredEnv: "LARPCODE_REQUIRE_MAC_CLI",
+  },
+  {
+    key: "darwin-arm64",
+    source: "packages/cli/dist-cli-darwin/cli-darwin-arm64/bin/opencode",
+    name: "larpcode-mac-arm64",
+    label: "macOS standalone CLI",
+    requiredEnv: "LARPCODE_REQUIRE_MAC_CLI",
   },
 ] as const
+const desktopArtifacts = [
+  "larpcode-desktop-linux-x64.AppImage",
+  "larpcode-desktop-linux-x64.deb",
+  "larpcode-desktop-linux-x64.rpm",
+  "larpcode-desktop-linux-arm64.AppImage",
+  "larpcode-desktop-linux-arm64.deb",
+  "larpcode-desktop-linux-arm64.rpm",
+  "larpcode-desktop-mac-x64.app.tar",
+  "larpcode-desktop-mac-arm64.app.tar",
+] as const
 const installScript = "script/install-cli.ps1"
-const linuxInstallScript = "script/install-cli.sh"
+const unixInstallScript = "script/install-cli.sh"
 const release = path.join(root, "dist", "release")
 const installerName = "LarpCode-Setup.exe"
 const cliName = "larpcode.exe"
@@ -96,23 +134,35 @@ function sha256(file: string) {
 await require(installer, "installer", 50 * 1024 * 1024)
 await require(cli, "standalone CLI", 20 * 1024 * 1024)
 await require(installScript, "CLI install script", 1024)
-await require(linuxInstallScript, "Linux CLI install script", 1024)
+await require(unixInstallScript, "Unix CLI install script", 1024)
 const desktopManifest = (await Bun.file("installer/app/desktop-pkg/package.json").json()) as { version?: string }
 if (desktopManifest.version !== version) {
   throw new Error(`desktop package version ${JSON.stringify(desktopManifest.version)} does not match VERSION ${version}`)
 }
-// The Linux binaries cannot be probed from the Windows job; the Linux jobs
-// run `--version` on them before uploading. Here we only check they exist
-// and are plausibly compiled CLIs, then publish them under stable asset
-// names.
-const includedLinuxClis: (typeof linuxClis)[number][] = []
-for (const linuxCli of linuxClis) {
-  if (await exists(linuxCli.source)) {
-    await require(linuxCli.source, `Linux standalone CLI (${linuxCli.key})`, 20 * 1024 * 1024)
-    includedLinuxClis.push(linuxCli)
-  } else if (process.env.LARPCODE_REQUIRE_LINUX_CLI === "1")
-    throw new Error(`Linux standalone CLI is missing: ${linuxCli.source} (LARPCODE_REQUIRE_LINUX_CLI=1)`)
-  else console.warn(`warning: ${linuxCli.source} not found; release will not include ${linuxCli.name}`)
+// The non-Windows binaries cannot be probed from the Windows job; their
+// platform jobs run `--version` on them before uploading. Here we only check
+// they exist and are plausibly compiled CLIs, then publish them under stable
+// asset names.
+const includedStandaloneClis: (typeof standaloneClis)[number][] = []
+for (const standaloneCli of standaloneClis) {
+  if (await exists(standaloneCli.source)) {
+    await require(standaloneCli.source, `${standaloneCli.label} (${standaloneCli.key})`, 20 * 1024 * 1024)
+    includedStandaloneClis.push(standaloneCli)
+  } else if (process.env[standaloneCli.requiredEnv] === "1")
+    throw new Error(
+      `${standaloneCli.label} is missing: ${standaloneCli.source} (${standaloneCli.requiredEnv}=1)`,
+    )
+  else console.warn(`warning: ${standaloneCli.source} not found; release will not include ${standaloneCli.name}`)
+}
+const includedDesktopArtifacts: string[] = []
+for (const name of desktopArtifacts) {
+  const source = path.join("dist", "desktop", name)
+  if (await exists(source)) {
+    await require(source, `Desktop artifact (${name})`, 20 * 1024 * 1024)
+    includedDesktopArtifacts.push(name)
+  } else if (process.env.LARPCODE_REQUIRE_DESKTOP === "1")
+    throw new Error(`Desktop artifact is missing: ${source} (LARPCODE_REQUIRE_DESKTOP=1)`)
+  else console.warn(`warning: ${source} not found; release will not include ${name}`)
 }
 
 if (process.platform !== "win32") throw new Error("release-assets.ts runs on Windows")
@@ -130,22 +180,25 @@ await mkdir(release, { recursive: true })
 
 await copyFile(installer, path.join(release, installerName))
 await copyFile(cli, path.join(release, cliName))
-for (const linuxCli of includedLinuxClis) await copyFile(linuxCli.source, path.join(release, linuxCli.name))
+for (const standaloneCli of includedStandaloneClis)
+  await copyFile(standaloneCli.source, path.join(release, standaloneCli.name))
+for (const name of includedDesktopArtifacts)
+  await copyFile(path.join("dist", "desktop", name), path.join(release, name))
 await copyFile(installScript, path.join(release, "install-cli.ps1"))
 // Normalize to LF: this script runs on the Windows release job, where a
 // checkout can hand us a CRLF install-cli.sh, and a CRLF shell script fails
-// on Linux with `set: invalid option: -` / `$'\r': command not found`.
+// on Linux/macOS with `set: invalid option: -` / `$'\r': command not found`.
 await Bun.write(
   path.join(release, "install-cli.sh"),
-  (await readFile(linuxInstallScript, "utf8")).replaceAll("\r\n", "\n"),
+  (await readFile(unixInstallScript, "utf8")).replaceAll("\r\n", "\n"),
 )
 await $`git archive --format=zip --prefix=LarpCode-${version}/ -o ${path.join(release, sourceName)} HEAD`
 
 const installerSha = await sha256(path.join(release, installerName))
 const cliSha = await sha256(path.join(release, cliName))
-const linuxCliShas = new Map<string, string>()
-for (const linuxCli of includedLinuxClis)
-  linuxCliShas.set(linuxCli.key, await sha256(path.join(release, linuxCli.name)))
+const standaloneCliShas = new Map<string, string>()
+for (const standaloneCli of includedStandaloneClis)
+  standaloneCliShas.set(standaloneCli.key, await sha256(path.join(release, standaloneCli.name)))
 
 await Bun.write(
   path.join(release, "update.json"),
@@ -162,11 +215,11 @@ await Bun.write(
           sha256: cliSha,
         },
         ...Object.fromEntries(
-          includedLinuxClis.map((linuxCli) => [
-            linuxCli.key,
+          includedStandaloneClis.map((standaloneCli) => [
+            standaloneCli.key,
             {
-              url: `https://github.com/${repository}/releases/download/${tag}/${linuxCli.name}`,
-              sha256: linuxCliShas.get(linuxCli.key)!,
+              url: `https://github.com/${repository}/releases/download/${tag}/${standaloneCli.name}`,
+              sha256: standaloneCliShas.get(standaloneCli.key)!,
             },
           ]),
         ),
@@ -203,11 +256,11 @@ if (manifest.assets?.["win32-x64"]?.sha256 !== cliSha) throw new Error("cli.json
 if (!manifest.assets?.["win32-x64"]?.url?.endsWith(`/${tag}/${cliName}`)) {
   throw new Error("cli.json has the wrong CLI url")
 }
-for (const linuxCli of includedLinuxClis) {
-  if (manifest.assets?.[linuxCli.key]?.sha256 !== linuxCliShas.get(linuxCli.key))
-    throw new Error(`cli.json has the wrong ${linuxCli.key} CLI sha256`)
-  if (!manifest.assets?.[linuxCli.key]?.url?.endsWith(`/${tag}/${linuxCli.name}`)) {
-    throw new Error(`cli.json has the wrong ${linuxCli.key} CLI url`)
+for (const standaloneCli of includedStandaloneClis) {
+  if (manifest.assets?.[standaloneCli.key]?.sha256 !== standaloneCliShas.get(standaloneCli.key))
+    throw new Error(`cli.json has the wrong ${standaloneCli.key} CLI sha256`)
+  if (!manifest.assets?.[standaloneCli.key]?.url?.endsWith(`/${tag}/${standaloneCli.name}`)) {
+    throw new Error(`cli.json has the wrong ${standaloneCli.key} CLI url`)
   }
 }
 
