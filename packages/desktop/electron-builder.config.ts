@@ -99,7 +99,9 @@ const getBase = (appId: string): Configuration => {
   const desktopName = `${appId}.desktop`
 
   return {
-    artifactName: "larpcode-desktop-${os}-${arch}.${ext}",
+    // Use the logical CPU name instead of electron-builder's ${arch}, which
+    // maps Linux targets to x86_64/amd64/aarch64 depending on the extension.
+    artifactName: `larpcode-desktop-\${os}-${target.cpu}.\${ext}`,
     directories: {
       output: "dist",
       buildResources: "resources",

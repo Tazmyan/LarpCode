@@ -53,7 +53,8 @@ test.each(channels)("channel identity for $channel", ({ channel, appId, productN
   const config = load(channel)
   expect(config.appId).toBe(appId)
   expect(config.productName).toBe(productName)
-  expect(config.artifactName).toBe("larpcode-desktop-${os}-${arch}.${ext}")
+  const cpu = process.arch === "arm64" ? "arm64" : "x64"
+  expect(config.artifactName).toBe(`larpcode-desktop-\${os}-${cpu}.\${ext}`)
   expect(config.protocols).toEqual({
     name: channel === "dev" ? "LarpCode" : productName,
     schemes: ["opencode"],
@@ -87,6 +88,17 @@ test.each(channels)("channel identity for $channel", ({ channel, appId, productN
   // fpm rejects flags after the first src=dest mapping, so the flag must come first.
   expect(config.rpm?.fpm?.[0]).toBe("--rpm-rpmbuild-define=_build_id_links none")
   expect(config.deb?.fpm).not.toContain("--rpm-rpmbuild-define=_build_id_links none")
+})
+
+test.each([
+  { target: "linux-x64", cpu: "x64" },
+  { target: "linux-arm64", cpu: "arm64" },
+  { target: "darwin-x64", cpu: "x64" },
+  { target: "darwin-arm64", cpu: "arm64" },
+  { target: "windows-x64", cpu: "x64" },
+  { target: "windows-arm64", cpu: "arm64" },
+])("artifact name uses target CPU for $target", ({ target, cpu }) => {
+  expect(load("prod", target).artifactName).toBe(`larpcode-desktop-\${os}-${cpu}.\${ext}`)
 })
 
 test.each([
