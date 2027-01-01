@@ -277,6 +277,68 @@ export async function startEgressProxy(): Promise<Handle> {
         endpoint,
       }
     }
+    if (state.mode === "hybrid") {
+      if (state.phase === "starting" || state.phase === "rotating" || state.phase === "failed") {
+        return {
+          kind: "warp",
+          phase: state.phase,
+          step: state.step,
+          error: state.error,
+          exitIp: state.exitIp,
+        }
+      }
+      if (state.phase !== "ready" && state.phase !== "active") {
+        return {
+          kind: "warp",
+          phase: "starting",
+          step: state.step ?? state.phase,
+          error: state.error,
+          exitIp: state.exitIp,
+        }
+      }
+      const fetched = await fetchDescriptor(sidecar)
+      if (!fetched.descriptor) {
+        return {
+          kind: "warp",
+          phase: state.phase,
+          step: "desktop proxy descriptor",
+          error: fetched.error,
+          exitIp: state.exitIp,
+        }
+      }
+      const descriptor = fetched.descriptor
+      const warpEndpoint = parseWarpEndpoint(descriptor)
+      if (descriptor.ok && descriptor.ready && warpEndpoint) {
+        return {
+          kind: "warp",
+          phase: state.phase,
+          step: descriptor.step,
+          error: descriptor.error,
+          exitIp: descriptor.exitIp ?? state.exitIp,
+          endpoint: warpEndpoint,
+        }
+      }
+      // When only Tor survived in Hybrid, the desktop session still routes
+      // opencode.ai through Tor and leaves other hosts direct (same as Tor).
+      const torEndpoint = parseTorEndpoint(descriptor)
+      if (descriptor.ok && descriptor.ready && torEndpoint) {
+        return {
+          kind: "tor",
+          phase: state.phase,
+          step: descriptor.step,
+          error: descriptor.error,
+          exitIp: descriptor.exitIp ?? state.exitIp,
+          endpoint: torEndpoint,
+        }
+      }
+      return {
+        kind: "warp",
+        phase: state.phase,
+        step: "desktop proxy descriptor",
+        error: descriptor.error ?? "Hybrid proxy endpoint is missing",
+        exitIp: descriptor.exitIp ?? state.exitIp,
+      }
+    }
     if (state.mode !== "warp") return { kind: "unavailable", error: "egress state has an unknown mode" }
 
     if (state.phase === "starting" || state.phase === "rotating" || state.phase === "failed") {

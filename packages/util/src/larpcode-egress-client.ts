@@ -162,9 +162,12 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
           }
         : undefined,
   }
+  const hasWarpEndpoint = Boolean(descriptor.warp?.httpUrl)
+  const hasTorEndpoint = Boolean(descriptor.tor?.socksUrl && descriptor.tor?.httpUrl)
   if (
-    (descriptor.mode === "warp" && descriptor.ready && !descriptor.warp?.httpUrl) ||
-    (descriptor.mode === "tor" && descriptor.ready && (!descriptor.tor?.socksUrl || !descriptor.tor?.httpUrl))
+    (descriptor.mode === "warp" && descriptor.ready && !hasWarpEndpoint) ||
+    (descriptor.mode === "tor" && descriptor.ready && !hasTorEndpoint) ||
+    (descriptor.mode === "hybrid" && descriptor.ready && !hasWarpEndpoint && !hasTorEndpoint)
   ) {
     return failClosed("egress descriptor was missing its proxy endpoint", descriptor.mode)
   }

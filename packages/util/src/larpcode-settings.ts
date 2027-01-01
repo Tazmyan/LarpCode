@@ -463,7 +463,7 @@ export function set(patch: Patch): Resolved {
     next.autoJbCatalogTtlHours = Math.floor(value)
   }
   if (patch.egress !== undefined) {
-    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, or tor")
+    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, tor, or hybrid")
     next.egress = patch.egress
     next.forceTor = patch.egress === "tor"
   } else if (patch.forceTor !== undefined) {

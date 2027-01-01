@@ -222,6 +222,12 @@ function tunnelProxyUrl(route: "warp" | "tor", snapshot: EgressSnapshot): string
   return url
 }
 
+function selectedTunnel(route: EgressMode, snapshot: EgressSnapshot): "warp" | "tor" {
+  if (route === "warp" || route === "tor") return route
+  if (route === "direct") return "warp"
+  throw new EgressNotReadyError(snapshot, "Hybrid route did not select a tunnel")
+}
+
 function withInit(input: RouteTarget, init: RequestInit | undefined): { input: Parameters<typeof fetch>[0]; init?: RequestInit } {
   return { input: input as Parameters<typeof fetch>[0], init }
 }
@@ -264,7 +270,8 @@ async function sendRouted(
     )
   }
 
-  const proxy = decision.route === "direct" ? false : tunnelProxyUrl(decision.route, snapshot)
+  const proxy =
+    decision.route === "direct" ? false : tunnelProxyUrl(selectedTunnel(decision.route, snapshot), snapshot)
   const transport: RouteTransport = options.baseTransport ?? "native"
   options.onTransport?.(transport)
 
@@ -356,7 +363,7 @@ export function wrapEgressFetch<T extends typeof fetch>(baseFetch: T): T {
     const decision = decideRoute(snapshot.mode, input as RouteTarget, snapshot)
     if (decision.needsTunnel && !canCarryTunnelProxy(baseFetch)) {
       if (decision.reason === "not-ready") throw new EgressNotReadyError(snapshot)
-      const label = snapshot.mode === "warp" ? "WARP" : "Tor"
+      const label = snapshot.mode === "warp" ? "WARP" : snapshot.mode === "hybrid" ? "Hybrid (WARP/Tor)" : "Tor"
       throw new Error(
         `This request transport cannot use ${label}. Switch to Direct or use the runtime's native fetch.`,
       )
@@ -369,7 +376,7 @@ export function wrapEgressFetch<T extends typeof fetch>(baseFetch: T): T {
 export function assertCustomFetchUsable(customFetch: unknown, snapshot: EgressSnapshot = getEgressSnapshot()): void {
   if (snapshot.mode === "direct") return
   if (isRoutedFetch(customFetch)) return
-  const label = snapshot.mode === "warp" ? "WARP" : "Tor"
+  const label = snapshot.mode === "warp" ? "WARP" : snapshot.mode === "hybrid" ? "Hybrid (WARP/Tor)" : "Tor"
   throw new Error(
     `This provider's custom fetch cannot use ${label}. Switch to Direct or remove the custom fetch.`,
   )
@@ -405,7 +412,7 @@ export async function routeCertifiedFetch(
   }
   if (!supportsCertifiedProxy()) {
     throw new Error(
-      `Client TLS certificates cannot be combined with ${decision.route === "direct" ? "the selected tunnel" : decision.route === "warp" ? "WARP" : "Tor"} on this runtime. Switch to Direct or remove the client certificate.`,
+      `Client TLS certificates cannot be combined with ${decision.route === "direct" ? "the selected tunnel" : decision.route === "warp" ? "WARP" : decision.route === "hybrid" ? "Hybrid" : "Tor"} on this runtime. Switch to Direct or remove the client certificate.`,
     )
   }
   let transport: RouteTransport = "native"
@@ -484,7 +491,7 @@ export function seedEgressSnapshot(mode: EgressMode): EgressSnapshot {
     if (current.mode === "direct" && current.phase === "off") return current
     return setEgressSnapshot({ mode: "direct", phase: "off" })
   }
-  const label = mode === "warp" ? "WARP" : "Tor"
+  const label = mode === "warp" ? "WARP" : mode === "hybrid" ? "Hybrid (WARP + Tor)" : "Tor"
   return setEgressSnapshot({
     mode,
     phase: "starting",

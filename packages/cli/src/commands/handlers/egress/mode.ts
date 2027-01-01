@@ -12,8 +12,8 @@ const handler = Effect.fn("cli.egress.mode")(function* (
 ) {
   const mode = input.mode
   const protocolFlag = Option.getOrUndefined(input.protocol)
-  if (protocolFlag !== undefined && mode !== "warp") {
-    return yield* Effect.fail(new Error("--protocol applies only to warp mode."))
+  if (protocolFlag !== undefined && mode !== "warp" && mode !== "hybrid") {
+    return yield* Effect.fail(new Error("--protocol applies only to warp or hybrid mode."))
   }
   const protocol = protocolFlag ?? LarpcodeSettings.resolved().warpProtocol
   const patch: LarpcodeSettings.Patch = {
@@ -25,7 +25,7 @@ const handler = Effect.fn("cli.egress.mode")(function* (
   if (!target) {
     LarpcodeSettings.set(patch)
     const lines = [`net:${mode}:local`, `  mode           ${mode} (file)`, "  server         not running"]
-    if (mode === "warp") lines.push(`  protocol       ${protocol}`)
+    if (mode === "warp" || mode === "hybrid") lines.push(`  protocol       ${protocol}`)
     if (mode !== "direct") {
       const required = requiredDependencies(mode, protocol)
       const dependencies = inspect().dependencies.filter((dependency) => required.includes(dependency.id))

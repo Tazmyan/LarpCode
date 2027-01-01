@@ -100,11 +100,19 @@ const EGRESS: Record<string, PublicEgressState | undefined> = {
   "tor-ready": { mode: "tor", phase: "ready", exitIp: "198.51.100.7" },
   "tor-active": { mode: "tor", phase: "active", exitIp: "198.51.100.7" },
   "tor-failed": { mode: "tor", phase: "failed", error: "tor bootstrap failed" },
+  hybrid: {
+    mode: "hybrid",
+    phase: "ready",
+    exitIp: "203.0.113.42",
+    warp: { host: "127.0.0.1", httpPort: 48000, ready: true },
+    tor: { host: "127.0.0.1", socksPort: 42000, httpPort: 42001, ready: true },
+  },
+  "hybrid-failed": { mode: "hybrid", phase: "failed", error: "WARP and Tor both failed" },
   unavailable: undefined,
 }
 
 const egressProxyState = (key: string | undefined): EgressProxyState => {
-  if (key === "warp-ready" || key === "warp-active") {
+  if (key === "warp-ready" || key === "warp-active" || key === "hybrid") {
     return {
       status: "applied",
       host: "127.0.0.1",
@@ -161,7 +169,13 @@ globalThis.fetch = Object.assign(
         if (typeof body.fingerprintRotation === "boolean") rotationSettings.fingerprintRotation = body.fingerprintRotation
         if (body.warpProtocol === "masque" || body.warpProtocol === "wireguard")
           rotationSettings.warpProtocol = body.warpProtocol
-        if (body.egress === "direct" || body.egress === "warp" || body.egress === "tor") egress = EGRESS[body.egress]
+        if (
+          body.egress === "direct" ||
+          body.egress === "warp" ||
+          body.egress === "tor" ||
+          body.egress === "hybrid"
+        )
+          egress = EGRESS[body.egress]
       }
       return new Response(
         JSON.stringify({

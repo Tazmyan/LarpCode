@@ -146,6 +146,23 @@ function torDescriptor(httpUrl = "http://127.0.0.1:43125", extra: Record<string,
   }
 }
 
+function hybridState(phase: string, extra: Record<string, unknown> = {}) {
+  return { ok: true, state: { mode: "hybrid", phase, exitIp: "203.0.113.5", ...extra } }
+}
+
+function hybridDescriptor(extra: Record<string, unknown> = {}) {
+  return {
+    ok: true,
+    mode: "hybrid",
+    phase: "ready",
+    ready: true,
+    exitIp: "203.0.113.5",
+    warp: { httpUrl: WARP_HTTP_URL },
+    tor: { httpUrl: "http://127.0.0.1:43125", httpPort: 43125 },
+    ...extra,
+  }
+}
+
 function pacScriptOf(config: Record<string, unknown>): string {
   expect(config.mode).toBe("pac_script")
   const value = String(config.pacScript)
@@ -347,6 +364,57 @@ describe("desktop egress proxy driver", () => {
     triggerPoll()
     await waitFor(() => (latestPublished()?.status === "no-proxy" ? true : undefined))
     expect(proxyCalls.at(-1)).toEqual({ mode: "direct" })
+  })
+
+  test("prefers WARP in Hybrid and falls back to the Tor bridge when only Tor survived", async () => {
+    await startWithRoutes({
+      state: () => hybridState("ready"),
+      client: () => hybridDescriptor(),
+    })
+    const applied = await waitFor(() => {
+      const value = latestPublished()
+      return value?.status === "applied" ? value : undefined
+    })
+    expect(applied).toEqual({
+      status: "applied",
+      host: "127.0.0.1",
+      port: 43123,
+      exitIp: "203.0.113.5",
+      phase: "ready",
+    })
+    expect(proxyCalls.at(-1)).toEqual({
+      mode: "fixed_servers",
+      proxyRules: "http=127.0.0.1:43123;https=127.0.0.1:43123",
+      proxyBypassRules: "localhost;127.0.0.1;[::1]",
+    })
+
+    fetchHandler = (url) => {
+      if (url.endsWith("/_larpcode/egress")) return Response.json(hybridState("ready"))
+      return Response.json(
+        hybridDescriptor({
+          warp: undefined,
+          tor: { httpUrl: "http://127.0.0.1:43126", httpPort: 43126 },
+        }),
+      )
+    }
+    triggerPoll()
+    await waitFor(() => {
+      const value = latestPublished()
+      return value?.status === "applied" && value.port === 43126 ? value : undefined
+    })
+    expect(pacScriptOf(proxyCalls.at(-1)!)).toContain("PROXY 127.0.0.1:43126")
+
+    fetchHandler = (url) => {
+      if (url.endsWith("/_larpcode/egress")) {
+        return Response.json(hybridState("failed", { step: "trace", error: "WARP and Tor both failed" }))
+      }
+      return Response.json({ ok: false, error: "not ready" })
+    }
+    triggerPoll()
+    await waitFor(() => {
+      const value = latestPublished()
+      return value?.status === "waiting" && value.reason === "server-failed" ? value : undefined
+    })
   })
 
   test.each([

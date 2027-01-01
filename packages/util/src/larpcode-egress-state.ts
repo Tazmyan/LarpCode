@@ -396,7 +396,7 @@ export function clientDescriptor(value: EgressSnapshot = snapshot): EgressClient
     error: value.error,
     lastRequest: value.lastRequest,
     warp:
-      value.warp && value.mode === "warp"
+      value.warp && (value.mode === "warp" || value.mode === "hybrid")
         ? {
             httpUrl: value.warp.httpUrl,
             ...(value.warp.socksUrl ? { socksUrl: value.warp.socksUrl } : {}),
@@ -404,7 +404,7 @@ export function clientDescriptor(value: EgressSnapshot = snapshot): EgressClient
           }
         : undefined,
     tor:
-      value.tor && value.mode === "tor"
+      value.tor && (value.mode === "tor" || value.mode === "hybrid")
         ? {
             socksUrl: value.tor.socksUrl,
             httpUrl: value.tor.httpUrl,

@@ -192,6 +192,34 @@ describe("network settings machine", () => {
       tone: "danger",
       params: undefined,
     },
+    {
+      label: "Hybrid starting",
+      snapshot: { mode: "hybrid", phase: "starting" } as const,
+      key: "settings.network.status.hybridStarting",
+      tone: "warning",
+      params: undefined,
+    },
+    {
+      label: "Hybrid ready",
+      snapshot: { mode: "hybrid", phase: "ready", exitIp: "203.0.113.5" } as const,
+      key: "settings.network.status.hybridReady",
+      tone: "accent",
+      params: { ip: "203.0.113.5" },
+    },
+    {
+      label: "Hybrid active",
+      snapshot: { mode: "hybrid", phase: "active", exitIp: "203.0.113.5" } as const,
+      key: "settings.network.status.hybridActive",
+      tone: "accent",
+      params: { ip: "203.0.113.5" },
+    },
+    {
+      label: "Hybrid failed",
+      snapshot: { mode: "hybrid", phase: "failed", error: "both failed" } as const,
+      key: "settings.network.status.hybridFailed",
+      tone: "danger",
+      params: undefined,
+    },
   ])("statusView describes $label for the persistent indicator", ({ snapshot, key, tone, params }) => {
     expect(statusView(snapshot)).toEqual({ key, tone, params })
   })
@@ -244,6 +272,7 @@ describe("network settings machine", () => {
   test("route previews and readiness fixes map to views and actions", () => {
     expect(routeNameView("warp")).toBe("settings.network.route.warp")
     expect(routeNameView("tor")).toBe("settings.network.route.tor")
+    expect(routeNameView("hybrid")).toBe("settings.network.route.hybrid")
     expect(routeNameView("direct")).toBe("settings.network.route.direct")
     expect(routeNameView(undefined)).toBe("settings.network.route.direct")
     expect(routeNameView("unknown")).toBe("settings.network.route.direct")

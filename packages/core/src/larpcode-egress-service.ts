@@ -158,6 +158,7 @@ let activeRun: Promise<unknown> | undefined
 const operationTokens = new Set<OperationToken>()
 let watchdogTimer: ReturnType<typeof setInterval> | undefined
 let watchdogFailures = 0
+const watchdogTunnelFailures = { warp: 0, tor: 0 }
 /** Registration-cooldown window already bypassed by an automatic recovery turn. */
 const recoveryBackoffBypass = new Map<string, string>()
 let watchdogMode: EgressMode | undefined
@@ -220,6 +221,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function logFailureTail(label: string, tail: unknown): void {
+  if (!Array.isArray(tail) || tail.length === 0) return
+  const lines = tail.filter((line): line is string => typeof line === "string")
+  if (lines.length === 0) return
+  writeDiag(`[egress] ${label} last ${lines.length} log line(s):`)
+  for (const line of lines) writeDiag(`[egress] ${label}| ${line}`)
+}
+
 export const WATCHDOG_INTERVAL_MS = 15_000
 export const WATCHDOG_FAILURE_THRESHOLD = 3
 export const WARP_RECOVERY_BASE_MS = 5_000
@@ -237,6 +246,8 @@ const WATCHDOG_WARP_PROBE_TIMEOUT_MS = 8_000
 
 function resetWatchdogProgress(): void {
   watchdogFailures = 0
+  watchdogTunnelFailures.warp = 0
+  watchdogTunnelFailures.tor = 0
   watchdogMode = undefined
   watchdogKey = undefined
   watchdogKeySince = 0
@@ -253,13 +264,15 @@ function clearWarpRecovery(resetAttempts = false): void {
 
 function warpRecoveryEligible(snapshot: EgressSnapshot = getEgressSnapshot()): boolean {
   const settings = LarpcodeSettings.resolved()
-  return (
-    settings.egress === "warp" &&
-    snapshot.mode === "warp" &&
-    snapshot.phase === "failed" &&
-    snapshot.step !== "Stopped" &&
-    snapshot.step !== "stop"
-  )
+  if (snapshot.step === "Stopped" || snapshot.step === "stop") return false
+  if (settings.egress === "warp") return snapshot.mode === "warp" && snapshot.phase === "failed"
+  if (settings.egress === "hybrid") {
+    if (snapshot.mode !== "hybrid") return false
+    if (snapshot.phase === "failed") return true
+    // Degraded hybrid: Tor is still serving opencode.ai, but WARP is missing.
+    return (snapshot.phase === "ready" || snapshot.phase === "active") && !snapshot.warp?.httpUrl && !activeWarp
+  }
+  return false
 }
 
 function scheduleWarpRecovery(reason: string): void {
@@ -291,7 +304,31 @@ async function recoverWarp(reason: string): Promise<void> {
       if (isCancelled(token) || gen !== preemptGeneration) return
       const snapshot = getEgressSnapshot()
       const settings = LarpcodeSettings.resolved()
-      if (settings.egress !== "warp" || !warpRecoveryEligible(snapshot)) return
+      if (!warpRecoveryEligible(snapshot)) return
+      if (snapshot.mode === "hybrid") {
+        writeDiag(`[egress] hybrid warp recovery start reason=${reason} attempt=${warpRecoveryAttempt}`)
+        try {
+          const result = await applyModeLocked("hybrid", token, { preserveRecovery: true })
+          if (!result.ok && !isCancelled(token) && gen === preemptGeneration && warpRecoveryEligible()) {
+            scheduleWarpRecovery(reason)
+          }
+        } catch (error) {
+          if (isCancelled(token) || gen !== preemptGeneration) return
+          writeDiag(`[egress] hybrid warp recovery failed: ${errorMessage(error)}`)
+          setEgressSnapshot({
+            mode: "hybrid",
+            phase: "failed",
+            step: "recovery",
+            error: errorMessage(error),
+            retryable: true,
+            installing: undefined,
+            ...historyFields(getEgressSnapshot()),
+          })
+          scheduleWarpRecovery(reason)
+        }
+        return
+      }
+      if (settings.egress !== "warp") return
       const carried = historyFields(snapshot)
       markTunnelOperation(token)
       updateEgressSnapshot((current) => ({
@@ -663,7 +700,11 @@ export function readinessEgress(): EgressReadiness {
         ? protocol === "masque"
           ? ["usque"]
           : ["wireproxy", "wgcf"]
-        : []
+        : mode === "hybrid"
+          ? protocol === "masque"
+            ? ["usque", "tor"]
+            : ["wireproxy", "wgcf", "tor"]
+          : []
   const relevant = report.dependencies.filter((dependency) => needed.includes(dependency.id))
   const missing = relevant.filter((dependency) => !dependency.installed)
   const tunnelReady = current.phase === "ready" || current.phase === "active"
@@ -674,7 +715,7 @@ export function readinessEgress(): EgressReadiness {
       ok: true,
       label: "Mode selected",
       detail: mode === "direct" ? "Direct — no tunnel" : badge(mode),
-      ...(mode === "direct" ? { hint: "Select WARP or Tor to route traffic through a tunnel." } : {}),
+      ...(mode === "direct" ? { hint: "Select WARP, Tor, or Hybrid to route traffic through a tunnel." } : {}),
     },
   ]
   if (mode !== "direct") {
@@ -703,7 +744,13 @@ export function readinessEgress(): EgressReadiness {
         ok: verified,
         label: "Exit verified",
         detail: verified
-          ? `${current.exitIp}${mode === "warp" ? " · WARP on" : " · Tor circuit"}`
+          ? `${current.exitIp}${
+              mode === "warp"
+                ? " · WARP on"
+                : mode === "hybrid"
+                  ? " · Hybrid (WARP + Tor)"
+                  : " · Tor circuit"
+            }`
           : "No verified exit IP yet",
         ...(!verified ? { hint: "Run a connection test.", fix: "test" as const } : {}),
       },
@@ -906,18 +953,18 @@ function failedOperation(
     ...carried,
   })
   writeDiag(`[egress] ${mode} ${step} failed: ${error}`)
-  if (mode === "warp") scheduleWarpRecovery(step)
+  if (mode === "warp" || mode === "hybrid") scheduleWarpRecovery(step)
   return { ok: false, state: getEgressState(), error: `${step}: ${error}` }
 }
 
 async function applyModeLocked(
   mode: EgressMode,
   token: OperationToken,
-  options: { keepRotation?: boolean } = {},
+  options: { keepRotation?: boolean; preserveRecovery?: boolean } = {},
 ): Promise<EgressOperationResult> {
   const previous = getEgressSnapshot()
   const carried = historyFields(previous)
-  clearWarpRecovery(true)
+  if (!options.preserveRecovery) clearWarpRecovery(true)
   if (isCancelled(token)) return cancelledOperation(mode)
   // Keep the supervised Tor daemon (and its HTTP bridge) warm across Tor and
   // WARP switches so switching back does not pay bootstrap again. Direct,
@@ -977,47 +1024,103 @@ async function applyModeLocked(
       ...carried,
     })
     const errors: string[] = []
+    const cleanupCancelled = async () => {
+      if (supersededTunnelCleanup(token)) return
+      const stop = protocol === "masque" ? operations.stopMasque : operations.stopWarp
+      activeWarp = undefined
+      activeWarpProtocol = undefined
+      activeTor = undefined
+      await Promise.allSettled([stop(egressOwner()), operations.stopTor(egressOwner())])
+    }
+    const setupWarpFn = protocol === "masque" ? operations.setupMasque : operations.setupWarp
     try {
-      const setup = protocol === "masque" ? operations.setupMasque : operations.setupWarp
-      const warpRes = await setup({
+      const warpRes = await setupWarpFn({
         owner: egressOwner(),
         log: (line) => writeDiag(line),
+        onInstalling: (info) => {
+          if (isCancelled(token)) return
+          updateEgressSnapshot((current) => ({
+            ...current,
+            installing: info,
+            step: info ? `Installing ${info.name} ${info.version}` : current.step,
+          }))
+        },
+        cancelled: () => isCancelled(token),
+        maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
       })
+      if (isCancelled(token) || (!warpRes.ok && warpRes.step === "cancelled")) {
+        await cleanupCancelled()
+        return cancelledOperation("hybrid")
+      }
       if (warpRes.ok) {
         activeWarp = warpRes.tunnel
         activeWarpProtocol = protocol
       } else {
         activeWarp = undefined
-        errors.push(`WARP: ${warpRes.error}`)
+        activeWarpProtocol = undefined
+        errors.push(`WARP: ${withMasqueHint(protocol, warpRes.step, warpRes.error)}`)
+        writeDiag(`[egress] hybrid warp setup failed step=${warpRes.step} error=${warpRes.error}`)
+        logFailureTail("warp-setup", warpRes.logTail)
       }
     } catch (error) {
       activeWarp = undefined
-      errors.push(`WARP: ${errorMessage(error)}`)
-    }
-    if (isCancelled(token)) return cancelledOperation("hybrid")
-    try {
-      const torRes = await operations.setupTor({
-        owner: egressOwner(),
-        log: (line) => writeDiag(line),
-      })
-      if (torRes.ok) {
-        activeTor = torRes.tunnel
-      } else {
-        activeTor = undefined
-        errors.push(`Tor: ${torRes.error}`)
+      activeWarpProtocol = undefined
+      if (isCancelled(token)) {
+        await cleanupCancelled()
+        return cancelledOperation("hybrid")
       }
-    } catch (error) {
-      activeTor = undefined
-      errors.push(`Tor: ${errorMessage(error)}`)
+      errors.push(`WARP: ${withMasqueHint(protocol, "startup", errorMessage(error))}`)
     }
-    if (isCancelled(token)) return cancelledOperation("hybrid")
+    if (isCancelled(token)) {
+      await cleanupCancelled()
+      return cancelledOperation("hybrid")
+    }
+    // Reuse the supervised Tor daemon across Tor/WARP/Hybrid switches.
+    if (!activeTor) {
+      try {
+        const torRes = await operations.setupTor({
+          owner: egressOwner(),
+          log: (line) => writeDiag(line),
+          onInstalling: (info) => {
+            if (isCancelled(token)) return
+            updateEgressSnapshot((current) => ({
+              ...current,
+              installing: info,
+              step: info ? `Installing ${info.name} ${info.version}` : current.step,
+            }))
+          },
+        })
+        if (isCancelled(token) || (!torRes.ok && torRes.step === "cancelled")) {
+          await cleanupCancelled()
+          return cancelledOperation("hybrid")
+        }
+        if (torRes.ok) {
+          activeTor = torRes.tunnel
+        } else {
+          activeTor = undefined
+          errors.push(`Tor: ${torRes.error}`)
+        }
+      } catch (error) {
+        activeTor = undefined
+        if (isCancelled(token)) {
+          await cleanupCancelled()
+          return cancelledOperation("hybrid")
+        }
+        errors.push(`Tor: ${errorMessage(error)}`)
+      }
+    }
+    if (isCancelled(token)) {
+      await cleanupCancelled()
+      return cancelledOperation("hybrid")
+    }
     if (!activeWarp && !activeTor) {
       return failedOperation("hybrid", "startup", errors.join("; ") || "Both WARP and Tor failed to start", carried)
     }
+    if (!options.preserveRecovery) clearWarpRecovery(true)
     setEgressSnapshot({
       mode: "hybrid",
       phase: "ready",
-      ...(activeWarp ? { warp: activeWarp } : {}),
+      ...(activeWarp ? { warp: warpSnapshotEndpoint(activeWarp) } : {}),
       ...(activeTor
         ? {
             tor: {
@@ -1037,6 +1140,7 @@ async function applyModeLocked(
       installing: undefined,
       ...carried,
     })
+    if (!activeWarp && activeTor) scheduleWarpRecovery(options.preserveRecovery ? "recovery" : "startup")
     return { ok: true, state: getEgressState() }
   }
 
@@ -1170,6 +1274,7 @@ async function enqueueFreeSetupWarp(
       ...carried,
     })
     writeDiag(`[egress] warp setup failed step=${outcome.step} error=${error}`)
+    logFailureTail("warp-setup", outcome.logTail)
     scheduleWarpRecovery("setup")
     return { ok: false, state: getEgressState(), error: `${outcome.step}: ${error}` }
   }
@@ -1255,7 +1360,7 @@ function watchdogTunnelFromSnapshot(snapshot: EgressSnapshot): WatchdogTunnel | 
 
 /** True only while the exact tunnel generation the probe started against is still live. */
 function matchesWatchdogTunnel(captured: WatchdogTunnel, snapshot: EgressSnapshot): boolean {
-  if (snapshot.mode !== captured.mode) return false
+  if (snapshot.mode !== captured.mode && snapshot.mode !== "hybrid") return false
   if (snapshot.phase !== "ready" && snapshot.phase !== "active") return false
   if (tunnelRequests !== captured.tunnelSeq) return false
   if (captured.mode === "warp") {
@@ -1299,7 +1404,44 @@ function scheduleWatchdogFailure(captured: WatchdogTunnel, error: string, detail
         }
       }
       if (isCancelled(token)) return
-      if (!matchesWatchdogTunnel(captured, getEgressSnapshot())) return
+      const current = getEgressSnapshot()
+      if (!matchesWatchdogTunnel(captured, current)) return
+      if (current.mode === "hybrid") {
+        let applied = false
+        updateEgressSnapshot((snap) => {
+          if (!matchesWatchdogTunnel(captured, snap)) return snap
+          applied = true
+          const hasWarp = captured.mode === "warp" ? false : Boolean(activeWarp || snap.warp?.httpUrl)
+          const hasTor = captured.mode === "tor" ? false : Boolean(activeTor || snap.tor?.socksUrl)
+          if (!hasWarp && !hasTor) {
+            return {
+              ...snap,
+              phase: "failed",
+              step: "watchdog",
+              error,
+              retryable: true,
+            }
+          }
+          const exitIp =
+            captured.mode === "warp"
+              ? (activeTor?.exitIp ?? snap.tor?.exitIp ?? snap.exitIp)
+              : (activeWarp?.exitIp ?? snap.warp?.exitIp ?? snap.exitIp)
+          const next = { ...snap, exitIp, error, step: undefined, retryable: undefined }
+          if (!hasWarp) next.warp = undefined
+          if (!hasTor) next.tor = undefined
+          return next
+        })
+        if (!applied) return
+        if (captured.mode === "warp") {
+          activeWarp = undefined
+          activeWarpProtocol = undefined
+        } else {
+          activeTor = undefined
+        }
+        writeDiag(`[egress] watchdog ${captured.mode} failed in hybrid: ${detail}`)
+        if (captured.mode === "warp") scheduleWarpRecovery("watchdog")
+        return
+      }
       let applied = false
       updateEgressSnapshot((snap) => {
         if (!matchesWatchdogTunnel(captured, snap)) return snap
@@ -1316,15 +1458,145 @@ function scheduleWatchdogFailure(captured: WatchdogTunnel, error: string, detail
       if (captured.mode === "warp") {
         activeWarp = undefined
         activeWarpProtocol = undefined
+      } else {
+        activeTor = undefined
+      }
+      if (captured.mode === "warp") {
         writeDiag(`[egress] watchdog warp failed: ${detail}`)
         scheduleWarpRecovery("watchdog")
       } else {
-        activeTor = undefined
         writeDiag(`[egress] watchdog tor failed: ${detail}`)
       }
     },
     () => undefined,
   )
+}
+
+async function watchdogHybridTick(snapshot: EgressSnapshot): Promise<void> {
+  const warpHttp = activeWarp?.httpUrl ?? snapshot.warp?.httpUrl
+  const warpCaptured: WatchdogTunnel | undefined = warpHttp
+    ? {
+        mode: "warp",
+        tunnelSeq: tunnelRequests,
+        protocol: activeWarpProtocol,
+        httpUrl: warpHttp,
+        socksPort: activeWarp?.socksPort ?? snapshotPort(activeWarp?.socksUrl ?? snapshot.warp?.socksUrl),
+      }
+    : undefined
+  const torCurrent = activeTor ?? parseTorFromSnapshot(snapshot)
+  const torCaptured: WatchdogTunnel | undefined = torCurrent
+    ? { mode: "tor", tunnelSeq: tunnelRequests, socksPort: torCurrent.socksPort }
+    : undefined
+  if (!warpCaptured && !torCaptured) {
+    resetWatchdogProgress()
+    return
+  }
+  const key = `hybrid:${tunnelRequests}:${warpCaptured?.httpUrl ?? ""}:${torCaptured?.socksPort ?? ""}`
+  if (watchdogMode !== "hybrid" || watchdogKey !== key) {
+    watchdogMode = "hybrid"
+    watchdogKey = key
+    watchdogKeySince = Date.now()
+    watchdogFailures = 0
+    watchdogTunnelFailures.warp = 0
+    watchdogTunnelFailures.tor = 0
+  }
+  if (warpCaptured) {
+    const trace = await probeWarpTrace(warpCaptured.httpUrl!, WATCHDOG_WARP_PROBE_TIMEOUT_MS)
+    const current = getEgressSnapshot()
+    if (!matchesWatchdogTunnel(warpCaptured, current)) return
+    if (!trace.ok) {
+      if (Date.now() - watchdogKeySince < WATCHDOG_GRACE_MS) {
+        writeDiag(`[egress] watchdog hybrid warp probe failed during grace window (not counted): ${trace.error}`)
+      } else {
+        watchdogTunnelFailures.warp += 1
+        writeDiag(
+          `[egress] watchdog hybrid warp probe failed (${watchdogTunnelFailures.warp}/${WATCHDOG_FAILURE_THRESHOLD}): ${trace.error}`,
+        )
+        if (watchdogTunnelFailures.warp >= WATCHDOG_FAILURE_THRESHOLD) {
+          watchdogTunnelFailures.warp = 0
+          await scheduleWatchdogFailure(warpCaptured, `WARP health check failed: ${trace.error}`, trace.error)
+          if (getEgressSnapshot().phase === "failed") return
+        }
+      }
+    } else {
+      watchdogTunnelFailures.warp = 0
+      clearWarpRecovery(true)
+      if (trace.ip !== current.exitIp) {
+        let applied = false
+        updateEgressSnapshot((snap) => {
+          if (!matchesWatchdogTunnel(warpCaptured, snap) || snap.exitIp === trace.ip) return snap
+          applied = true
+          return {
+            ...snap,
+            exitIp: trace.ip,
+            verifiedAt: Date.now(),
+            warp: snap.warp ? { ...snap.warp, exitIp: trace.ip } : snap.warp,
+          }
+        })
+        if (applied) {
+          writeDiag(`[egress] watchdog hybrid warp ip changed ${current.exitIp ?? "unknown"} -> ${trace.ip}`)
+          if (activeWarp) activeWarp = { ...activeWarp, exitIp: trace.ip }
+        }
+      }
+      if (Date.now() - watchdogRouteCheckedAt >= WATCHDOG_ROUTE_INTERVAL_MS) {
+        watchdogRouteCheckedAt = Date.now()
+        const route = await operations.checkWarpRoute(trace.ip, { log: (line) => writeDiag(line) })
+        const after = getEgressSnapshot()
+        if (after.mode !== "hybrid" || (after.phase !== "ready" && after.phase !== "active")) return
+        if (!route.ok) {
+          watchdogTunnelFailures.warp = 0
+          await scheduleWatchdogFailure(warpCaptured, route.problem.error, route.problem.error)
+          writeDiag(`[egress] watchdog hybrid wrong warp route: ${route.problem.error}`)
+          if (getEgressSnapshot().phase === "failed") return
+        }
+      }
+    }
+  }
+  const mid = getEgressSnapshot()
+  const torNow = activeTor ?? parseTorFromSnapshot(mid)
+  if (
+    torCaptured &&
+    torNow &&
+    mid.mode === "hybrid" &&
+    mid.tor?.socksUrl &&
+    matchesWatchdogTunnel(torCaptured, mid)
+  ) {
+    const proof = await probeTorExit(torCaptured.socksPort ?? torNow.socksPort, 5_000)
+    const current = getEgressSnapshot()
+    if (!matchesWatchdogTunnel(torCaptured, current)) return
+    if (!proof.ok) {
+      watchdogTunnelFailures.tor += 1
+      writeDiag(
+        `[egress] watchdog hybrid tor probe failed (${watchdogTunnelFailures.tor}/${WATCHDOG_FAILURE_THRESHOLD}): ${proof.error}`,
+      )
+      if (watchdogTunnelFailures.tor >= WATCHDOG_FAILURE_THRESHOLD) {
+        watchdogTunnelFailures.tor = 0
+        await scheduleWatchdogFailure(torCaptured, `Tor health check failed: ${proof.error}`, proof.error)
+      }
+      return
+    }
+    watchdogTunnelFailures.tor = 0
+    const warpPresent = Boolean(activeWarp || current.warp?.httpUrl)
+    const nextExitIp = warpPresent ? current.exitIp : proof.ip
+    if (proof.ip !== current.tor?.exitIp || nextExitIp !== current.exitIp) {
+      let applied = false
+      updateEgressSnapshot((snap) => {
+        if (!matchesWatchdogTunnel(torCaptured, snap)) return snap
+        if (snap.tor?.exitIp === proof.ip && snap.exitIp === nextExitIp) return snap
+        applied = true
+        return {
+          ...snap,
+          exitIp: nextExitIp,
+          verifiedAt: Date.now(),
+          tor: snap.tor ? { ...snap.tor, exitIp: proof.ip } : snap.tor,
+        }
+      })
+      if (applied) {
+        writeDiag(`[egress] watchdog hybrid tor ip changed ${current.tor?.exitIp ?? "unknown"} -> ${proof.ip}`)
+      }
+      if (activeTor) activeTor = { ...activeTor, exitIp: proof.ip }
+    }
+  }
 }
 
 export async function watchdogTick(): Promise<void> {
@@ -1334,6 +1606,10 @@ export async function watchdogTick(): Promise<void> {
     const snapshot = getEgressSnapshot()
     if (snapshot.mode === "direct" || (snapshot.phase !== "ready" && snapshot.phase !== "active")) {
       resetWatchdogProgress()
+      return
+    }
+    if (snapshot.mode === "hybrid") {
+      await watchdogHybridTick(snapshot)
       return
     }
     const captured = watchdogTunnelFromSnapshot(snapshot)
@@ -1462,7 +1738,7 @@ export async function startEgressService(): Promise<PublicEgressState> {
   setEgressSnapshot({
     mode,
     phase: "starting",
-    step: mode === "warp" ? "Starting WARP" : "Starting Tor",
+    step: mode === "warp" ? "Starting WARP" : mode === "hybrid" ? "Starting Hybrid (WARP + Tor)" : "Starting Tor",
     error: `Waiting for ${badge(mode)} to become ready`,
   })
   void enqueue(
@@ -1517,7 +1793,7 @@ export async function setupEgress(): Promise<EgressOperationResult> {
         fallbackMode = mode
         if (isCancelled(token)) return cancelledOperation(mode)
         if (mode === "direct") {
-          return { ok: false, state: getEgressState(), error: "Select Cloudflare WARP or Tor first." }
+          return { ok: false, state: getEgressState(), error: "Select Cloudflare WARP, Tor, or Hybrid first." }
         }
         return await applyModeLocked(mode, token)
       } catch (error) {
@@ -1593,6 +1869,139 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
             return { ok: false, state: getEgressState(), error: probe.error, probe }
           }
           return { ok: true, state: getEgressState(), ...(probe ? { probe } : {}) }
+        }
+        if (current.mode === "hybrid") {
+          const carried = historyFields(current)
+          const errors: string[] = []
+          const warpHttp = activeWarp?.httpUrl ?? current.warp?.httpUrl
+          const tor = activeTor ?? parseTorFromSnapshot(current)
+          if (!warpHttp && !tor) {
+            const error = "Neither WARP nor Tor is running."
+            setEgressSnapshot({
+              mode: "hybrid",
+              phase: "failed",
+              step: "test",
+              error,
+              retryable: true,
+              ...carried,
+            })
+            scheduleWarpRecovery("test")
+            return { ok: false, state: getEgressState(), error }
+          }
+          let warpIp: string | undefined
+          let torIp: string | undefined
+          if (warpHttp) {
+            const trace = await operations.waitForWarpTrace(warpHttp, 10_000)
+            if (isCancelled(token)) return cancelledOperation("hybrid")
+            if (!trace.ok) {
+              const protocol = activeWarpProtocol ?? LarpcodeSettings.resolved().warpProtocol
+              const stop = protocol === "masque" ? operations.stopMasque : operations.stopWarp
+              activeWarp = undefined
+              activeWarpProtocol = undefined
+              try {
+                await stop(egressOwner())
+              } catch (error) {
+                writeDiag(`[egress] test stop WARP failed: ${errorMessage(error)}`)
+              }
+              errors.push(`WARP: ${trace.error}`)
+            } else {
+              const route = await operations.checkWarpRoute(trace.ip, { log: (line) => writeDiag(line) })
+              if (isCancelled(token)) return cancelledOperation("hybrid")
+              if (!route.ok) {
+                const protocol = activeWarpProtocol ?? LarpcodeSettings.resolved().warpProtocol
+                const stop = protocol === "masque" ? operations.stopMasque : operations.stopWarp
+                activeWarp = undefined
+                activeWarpProtocol = undefined
+                try {
+                  await stop(egressOwner())
+                } catch (error) {
+                  writeDiag(`[egress] test stop WARP failed: ${errorMessage(error)}`)
+                }
+                errors.push(`WARP: ${route.problem.error}`)
+              } else {
+                warpIp = trace.ip
+              }
+            }
+          }
+          if (tor) {
+            const proof = await operations.probeTorExit(tor.socksPort)
+            if (isCancelled(token)) return cancelledOperation("hybrid")
+            if (!proof.ok) {
+              activeTor = undefined
+              try {
+                await operations.stopTor(egressOwner())
+              } catch (error) {
+                writeDiag(`[egress] test stop Tor failed: ${errorMessage(error)}`)
+              }
+              errors.push(`Tor: ${proof.error}`)
+            } else {
+              torIp = proof.ip
+            }
+          }
+          if (isCancelled(token)) return cancelledOperation("hybrid")
+          if (warpIp !== undefined && activeWarp) activeWarp = { ...activeWarp, exitIp: warpIp }
+          if (torIp !== undefined && activeTor) activeTor = { ...activeTor, exitIp: torIp }
+          const hasWarp = warpIp !== undefined
+          const hasTor = torIp !== undefined
+          if (!hasWarp && !hasTor) {
+            const error = errors.join("; ") || "Hybrid health check failed"
+            setEgressSnapshot({
+              mode: "hybrid",
+              phase: "failed",
+              step: "test",
+              error,
+              retryable: true,
+              ...carried,
+            })
+            scheduleWarpRecovery("test")
+            return { ok: false, state: getEgressState(), error }
+          }
+          const now = Date.now()
+          const warpEndpoint =
+            hasWarp && activeWarp
+              ? warpSnapshotEndpoint(activeWarp)
+              : hasWarp && current.warp
+                ? { ...current.warp, exitIp: warpIp }
+                : undefined
+          const torEndpoint =
+            hasTor && activeTor
+              ? {
+                  socksUrl: activeTor.socksUrl,
+                  httpUrl: activeTor.httpUrl,
+                  httpPort: activeTor.httpPort,
+                  controlPort: activeTor.controlPort,
+                  exitIp: torIp ?? activeTor.exitIp,
+                }
+              : hasTor && current.tor
+                ? { ...current.tor, exitIp: torIp }
+                : undefined
+          const updated = setEgressSnapshot({
+            mode: "hybrid",
+            phase: current.phase === "active" ? "active" : "ready",
+            ...(warpEndpoint ? { warp: warpEndpoint } : {}),
+            ...(torEndpoint ? { tor: torEndpoint } : {}),
+            exitIp: warpIp ?? torIp,
+            verifiedAt: now,
+            step: undefined,
+            error: errors.length > 0 ? errors.join("; ") : undefined,
+            retryable: undefined,
+            ...carried,
+          })
+          if (!hasWarp && hasTor) scheduleWarpRecovery("test")
+          const probe = target ? await probeTarget(target) : undefined
+          if (isCancelled(token)) return cancelledOperation("hybrid")
+          if (probe && !probe.ok) {
+            return { ok: false, state: publicEgressState(updated), error: probe.error, probe }
+          }
+          if (errors.length > 0) {
+            return {
+              ok: false,
+              state: publicEgressState(updated),
+              error: errors.join("; "),
+              ...(probe ? { probe } : {}),
+            }
+          }
+          return { ok: true, state: publicEgressState(updated), ...(probe ? { probe } : {}) }
         }
         if (current.mode === "warp") {
           const httpUrl = activeWarp?.httpUrl ?? current.warp?.httpUrl
@@ -1720,7 +2129,7 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
           installing: undefined,
           ...historyFields(initial.mode === mode ? initial : latest),
         })
-        if (mode === "warp") scheduleWarpRecovery("test")
+        if (mode === "warp" || mode === "hybrid") scheduleWarpRecovery("test")
         return { ok: false, state: getEgressState(), error: message }
       }
     },
@@ -1905,11 +2314,20 @@ export async function rotateEgress(
           steps,
         )
       }
-      if (mode === "warp") clearWarpRecovery(true)
+      if (mode === "hybrid" && !live) {
+        return rotationFailure(
+          "hybrid",
+          "not-running",
+          "Hybrid is not running. Start Hybrid before rotating its identity.",
+          current,
+          steps,
+        )
+      }
+      if (mode === "warp" || mode === "hybrid") clearWarpRecovery(true)
       let skipFreshRegistration = false
       let recoveryBypassKey: string | undefined
       let recoveryBypassBackoff = 0
-      if (mode === "warp") {
+      if (mode === "warp" || mode === "hybrid") {
         const warpDir = warpStateDir(egressOwner())
         const backoff = registrationBackoffRemaining(warpDir)
         if (backoff > 0) {
@@ -1935,9 +2353,11 @@ export async function rotateEgress(
             const guidance =
               warpProtocol === "masque"
                 ? "You can switch the WARP protocol to WireGuard in Network settings, or use Direct."
-                : "You can use Tor or Direct."
+                : mode === "hybrid"
+                  ? "You can rotate Tor or switch to Direct."
+                  : "You can use Tor or Direct."
             const outcome = rotationFailure(
-              "warp",
+              mode,
               "register",
               `${registrar} is cooling down after Cloudflare rate limiting. Try again in ${minutes} min. ${guidance}`,
               current,
@@ -1947,7 +2367,7 @@ export async function rotateEgress(
             const at = Date.now()
             logRotation({
               at,
-              mode: "warp",
+              mode,
               status: "failed",
               ipBefore: current.exitIp ?? null,
               ipAfter: null,
@@ -2009,6 +2429,231 @@ export async function rotateEgress(
     }))
     writeDiag(`[egress] rotate start mode=${mode}`)
 
+    if (mode === "hybrid") {
+      const subSteps = [...steps]
+      const warpBefore = activeWarp
+      const torBefore = activeTor
+      let warpFailure: { step: string; error: string; retryAfterMs?: number } | undefined
+      let torFailure: { step: string; error: string } | undefined
+      let warpStatus: string | undefined
+      let torStatus: string | undefined
+      const hadWarp = Boolean(warpBefore) || Boolean(current.warp?.httpUrl)
+      const hadTor = Boolean(torBefore)
+      if (hadWarp) {
+        if (!warpBefore) {
+          warpFailure = { step: "not-running", error: "WARP is not running." }
+        } else {
+          const rotate = warpProtocol === "masque" ? operations.rotateMasque : operations.rotateWarp
+          const outcome = await rotate({
+            owner: egressOwner(),
+            ipBefore: current.exitIp ?? null,
+            log: (line) => writeDiag(line),
+            onInstalling: (info) => {
+              if (isCancelled(token)) return
+              updateEgressSnapshot((snap) => ({
+                ...snap,
+                installing: info,
+                step: info ? `Installing ${info.name} ${info.version}` : snap.step,
+              }))
+            },
+            cancelled: () => isCancelled(token),
+            maxEndpointAttempts: ROTATION_ENDPOINT_ATTEMPTS,
+            skipFreshRegistration,
+          })
+          subSteps.push(...outcome.steps)
+          if (isCancelled(token) || (outcome.status === "failed" && outcome.step === "cancelled")) {
+            if (!supersededTunnelCleanup(token)) {
+              const stop = warpProtocol === "masque" ? operations.stopMasque : operations.stopWarp
+              activeWarp = undefined
+              activeWarpProtocol = undefined
+              try {
+                await stop(egressOwner())
+              } catch {
+                /* cancelled rotation cleanup is best effort */
+              }
+            }
+            return rotationFailure(
+              "hybrid",
+              "cancelled",
+              "Hybrid rotation was cancelled because egress switched to Direct.",
+              current,
+              subSteps,
+              { ip_before: outcome.ip_before },
+            )
+          }
+          if (outcome.status === "failed") {
+            const failureError = withMasqueHint(warpProtocol, outcome.step, outcome.error)
+            logFailureTail("warp-rotate", "logTail" in outcome ? outcome.logTail : undefined)
+            const kept = outcome.tunnel ?? (outcome.keptPrevious ? activeWarp : undefined)
+            if (kept) {
+              activeWarp = kept
+              activeWarpProtocol = warpProtocol
+            } else {
+              activeWarp = undefined
+              activeWarpProtocol = undefined
+              try {
+                await operations.stopWarp(egressOwner())
+              } catch {
+                /* best effort */
+              }
+              try {
+                await operations.stopMasque(egressOwner())
+              } catch {
+                /* best effort */
+              }
+            }
+            warpFailure = {
+              step: outcome.step,
+              error: failureError,
+              ...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
+            }
+          } else {
+            activeWarp = outcome.tunnel
+            activeWarpProtocol = warpProtocol
+            warpStatus = outcome.status
+          }
+        }
+      }
+      if (hadTor && torBefore) {
+        const outcome = await operations.rotateTor({
+          owner: egressOwner(),
+          tunnel: torBefore,
+          ipBefore: current.exitIp ?? null,
+          log: (line) => writeDiag(line),
+        })
+        subSteps.push(...outcome.steps)
+        if (isCancelled(token)) {
+          return rotationFailure(
+            "hybrid",
+            "cancelled",
+            "Hybrid rotation was cancelled because egress switched to Direct.",
+            current,
+            subSteps,
+            { ip_before: outcome.ip_before },
+          )
+        }
+        if (outcome.status === "failed") {
+          activeTor = undefined
+          try {
+            await operations.stopTor(egressOwner())
+          } catch {
+            /* best effort */
+          }
+          torFailure = { step: outcome.step, error: outcome.error }
+        } else {
+          torStatus = outcome.status
+          if (outcome.ip_after && activeTor) activeTor = { ...activeTor, exitIp: outcome.ip_after }
+        }
+      }
+      if (isCancelled(token)) {
+        return rotationFailure(
+          "hybrid",
+          "cancelled",
+          "Hybrid rotation was cancelled because egress switched to Direct.",
+          current,
+          subSteps,
+        )
+      }
+      const now = Date.now()
+      const hasWarp = Boolean(activeWarp)
+      const hasTor = Boolean(activeTor)
+      if (!hasWarp && !hasTor) {
+        const primaryFailure = warpFailure ?? torFailure
+        const error =
+          [warpFailure ? `WARP: ${warpFailure.error}` : undefined, torFailure ? `Tor: ${torFailure.error}` : undefined]
+            .filter(Boolean)
+            .join("; ") || "Hybrid rotation failed"
+        const step = primaryFailure?.step ?? "rotate"
+        setEgressSnapshot({
+          mode: "hybrid",
+          phase: "failed",
+          step,
+          error,
+          retryable: true,
+          installing: undefined,
+          ...historyFields(current),
+        })
+        logRotation({
+          at: now,
+          mode: "hybrid",
+          status: "failed",
+          ipBefore: current.exitIp ?? null,
+          ipAfter: null,
+          step,
+          error,
+          ...(warpFailure?.retryAfterMs !== undefined ? { retryAfterMs: warpFailure.retryAfterMs } : {}),
+        })
+        scheduleWarpRecovery("rotate")
+        return {
+          status: "failed",
+          mode: "hybrid",
+          ip_before: current.exitIp ?? null,
+          ip_after: null,
+          steps: subSteps,
+          step,
+          error,
+          ...(warpFailure?.retryAfterMs !== undefined ? { retryAfterMs: warpFailure.retryAfterMs } : {}),
+        }
+      }
+      const finalIp = activeWarp?.exitIp ?? activeTor?.exitIp ?? current.exitIp
+      const partialFailure = warpFailure ?? torFailure
+      const partialError = partialFailure
+        ? [warpFailure ? `WARP: ${warpFailure.error}` : undefined, torFailure ? `Tor: ${torFailure.error}` : undefined]
+            .filter(Boolean)
+            .join("; ")
+        : undefined
+      const status = partialFailure
+        ? "failed"
+        : warpStatus === "unverified" || torStatus === "unverified"
+          ? "unverified"
+          : finalIp && current.exitIp && finalIp === current.exitIp
+            ? "same_ip"
+            : "rotated"
+      setEgressSnapshot({
+        mode: "hybrid",
+        phase: "ready",
+        ...(activeWarp ? { warp: warpSnapshotEndpoint(activeWarp) } : {}),
+        ...(activeTor
+          ? {
+              tor: {
+                socksUrl: activeTor.socksUrl,
+                httpUrl: activeTor.httpUrl,
+                httpPort: activeTor.httpPort,
+                controlPort: activeTor.controlPort,
+                exitIp: activeTor.exitIp,
+              },
+            }
+          : {}),
+        exitIp: finalIp,
+        verifiedAt: now,
+        rotatedAt: now,
+        step: undefined,
+        error: partialError,
+        retryable: undefined,
+        installing: undefined,
+        ...historyFields(current),
+      })
+      rotateFingerprintForNewExit(current.exitIp, finalIp)
+      logRotation({
+        at: now,
+        mode: "hybrid",
+        status,
+        ipBefore: current.exitIp ?? null,
+        ipAfter: finalIp ?? null,
+        ...(partialFailure ? { step: partialFailure.step, error: partialError } : {}),
+      })
+      if (warpFailure && hasTor) scheduleWarpRecovery("rotate")
+      return {
+        status: status as RotationOutcome["status"],
+        mode: "hybrid",
+        ip_before: current.exitIp ?? null,
+        ip_after: finalIp ?? null,
+        steps: subSteps,
+        ...(partialFailure ? { step: partialFailure.step, error: partialError } : {}),
+        ...(warpFailure?.retryAfterMs !== undefined ? { retryAfterMs: warpFailure.retryAfterMs } : {}),
+      }
+    }
+
     if (mode === "warp") {
       const rotate = warpProtocol === "masque" ? operations.rotateMasque : operations.rotateWarp
       const outcome = await rotate({
@@ -2050,6 +2695,7 @@ export async function rotateEgress(
       const now = Date.now()
       if (outcome.status === "failed") {
         const failureError = withMasqueHint(warpProtocol, outcome.step, outcome.error)
+        logFailureTail("warp-rotate", "logTail" in outcome ? outcome.logTail : undefined)
         const kept = outcome.tunnel ?? (outcome.keptPrevious ? activeWarp : undefined)
         if (kept) {
           // The previous WARP connection survived a failed rotation; keep WARP
@@ -2256,6 +2902,28 @@ export async function rotateEgress(
           error: message,
         })
         return rotationFailure("warp", "rotate", message, current, steps)
+      }
+      if (mode === "hybrid") {
+        setEgressSnapshot({
+          mode: "hybrid",
+          phase: "failed",
+          step: "rotate",
+          error: message,
+          retryable: true,
+          installing: undefined,
+          ...historyFields(current),
+        })
+        scheduleWarpRecovery("rotate")
+        logRotation({
+          at,
+          mode: "hybrid",
+          status: "failed",
+          ipBefore: current.exitIp ?? null,
+          ipAfter: null,
+          step: "rotate",
+          error: message,
+        })
+        return rotationFailure("hybrid", "rotate", message, current, steps)
       }
       setEgressSnapshot({
         ...current,

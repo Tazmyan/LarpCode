@@ -187,6 +187,7 @@ function readRotationSettings(value: Partial<RotationSettings> | undefined, fall
 function requiredDependencyIds(mode: NetworkMode, protocol: WarpProtocol): readonly string[] {
   if (mode === "tor") return ["tor"]
   if (mode === "warp") return protocol === "masque" ? ["usque"] : ["wireproxy", "wgcf"]
+  if (mode === "hybrid") return protocol === "masque" ? ["usque", "tor"] : ["wireproxy", "wgcf", "tor"]
   return []
 }
 
@@ -927,6 +928,13 @@ export function SettingsNetwork() {
         name: t("settings.network.mode.tor"),
         description: t("settings.network.mode.tor.description"),
       },
+      {
+        mode: "hybrid",
+        name: t("settings.network.mode.hybrid"),
+        label: t("settings.network.mode.hybrid.label"),
+        tone: "accent",
+        description: t("settings.network.mode.hybrid.description"),
+      },
     ],
   )
 
@@ -995,14 +1003,21 @@ export function SettingsNetwork() {
   const desktopProxy = createMemo(() => {
     const value = desktop()
     const mode = snapshot()?.mode
-    if (mode !== "warp" && mode !== "tor") return undefined
+    if (mode !== "warp" && mode !== "tor" && mode !== "hybrid") return undefined
     return value && value.status !== "no-proxy" ? value : undefined
   })
-  const desktopMode = () => (snapshot()?.mode === "tor" ? "tor" : "warp")
+  const desktopMode = () => {
+    const mode = snapshot()?.mode
+    return mode === "tor" ? "tor" : mode === "hybrid" ? "hybrid" : "warp"
+  }
   const desktopWaitingKey = (reason: string) =>
     desktopMode() === "tor" && reason.startsWith("server-")
       ? `settings.network.desktop.waiting.tor.${reason}`
-      : `settings.network.desktop.waiting.${reason}`
+      : desktopMode() === "hybrid" && reason.startsWith("server-")
+        ? `settings.network.desktop.waiting.hybrid.${reason}`
+        : `settings.network.desktop.waiting.${reason}`
+  const desktopPrefix = () =>
+    desktopMode() === "tor" ? "tor" : desktopMode() === "hybrid" ? "hybrid" : ""
 
   let bridgeFileInput: HTMLInputElement | undefined
 
@@ -1053,7 +1068,7 @@ export function SettingsNetwork() {
           </div>
         </section>
 
-        <Show when={selectedMode(page.machine) === "warp"}>
+        <Show when={selectedMode(page.machine) === "warp" || selectedMode(page.machine) === "hybrid"}>
           <Show when={page.rotation}>
             {(rotation) => (
               <section class="settings-section" aria-label={t("settings.network.protocol.title")}>
@@ -1215,7 +1230,13 @@ export function SettingsNetwork() {
                     </SettingsRow>
                     <SettingsRow
                       title={t("settings.network.exitIp")}
-                      description={current().mode === "tor" && ready() ? t("settings.network.torVerified") : ""}
+                      description={
+                        current().mode === "tor" && ready()
+                          ? t("settings.network.torVerified")
+                          : current().mode === "hybrid" && ready()
+                            ? t("settings.network.hybridVerified")
+                            : ""
+                      }
                     >
                       <span class="network-mono" data-action="settings-network-exit-ip">
                         {current().exitIp ?? t("settings.network.exitIp.none")}
@@ -1261,12 +1282,44 @@ export function SettingsNetwork() {
                       )}
                     </Show>
                   </SettingsList>
-                  <Show when={failed() && current().error}>
+                  <Show when={current().error && current().mode !== "direct"}>
                     <div class="network-failure" role="alert" data-action="settings-network-error">
                       <p>{[current().step, current().error].filter(Boolean).join(": ")}</p>
+                      <p class="network-note">{t("settings.network.failure.hint")}</p>
+                      <div class="network-actions">
+                        <Button
+                          variant="outline"
+                          size="small"
+                          disabled={page.diagBusy}
+                          data-action="settings-network-failure-copy-report"
+                          onClick={() => void copyDiagReport()}
+                        >
+                          {t("settings.network.diagnostics.copyReport")}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="small"
+                          disabled={page.diagBusy}
+                          data-action="settings-network-failure-show-log"
+                          onClick={() => {
+                            if (page.diagLogOpen) setPage("diagLogOpen", false)
+                            else void loadDiagLog()
+                          }}
+                        >
+                          {page.diagLogOpen
+                            ? t("settings.network.diagnostics.hideLog")
+                            : t("settings.network.diagnostics.showLog")}
+                        </Button>
+                      </div>
                     </div>
                   </Show>
-                  <Show when={failed() && current().mode === "warp" && warpProtocol() === "masque"}>
+                  <Show
+                    when={
+                      failed() &&
+                      (current().mode === "warp" || current().mode === "hybrid") &&
+                      warpProtocol() === "masque"
+                    }
+                  >
                     <p class="network-note" data-action="settings-network-masque-hint">
                       {t("settings.network.masqueLimited")}
                     </p>
@@ -1302,7 +1355,9 @@ export function SettingsNetwork() {
                         >
                           {current().mode === "tor"
                             ? t("settings.network.action.torTest")
-                            : t("settings.network.action.test")}
+                            : current().mode === "hybrid"
+                              ? t("settings.network.action.hybridTest")
+                              : t("settings.network.action.test")}
                         </Button>
                         <Button
                           variant="outline"
@@ -1313,7 +1368,9 @@ export function SettingsNetwork() {
                         >
                           {current().mode === "tor"
                             ? t("settings.network.action.rotateCircuit")
-                            : t("settings.network.action.rotate")}
+                            : current().mode === "hybrid"
+                              ? t("settings.network.action.rotateHybrid")
+                              : t("settings.network.action.rotate")}
                         </Button>
                         <Button
                           variant="ghost-danger"
@@ -1326,7 +1383,7 @@ export function SettingsNetwork() {
                         </Button>
                       </Show>
                       <Show when={failed()}>
-                        <Show when={current().mode === "warp"}>
+                        <Show when={current().mode === "warp" || current().mode === "hybrid"}>
                           <Button
                             variant="outline"
                             size="small"
@@ -1359,6 +1416,16 @@ export function SettingsNetwork() {
                             onClick={() => void act("mode", "tor")}
                           >
                             {t("settings.network.action.switchTor")}
+                          </Button>
+                        </Show>
+                        <Show when={current().mode !== "hybrid" && current().mode !== "direct"}>
+                          <Button
+                            variant="ghost"
+                            size="small"
+                            data-action="settings-network-switch-hybrid"
+                            onClick={() => void act("mode", "hybrid")}
+                          >
+                            {t("settings.network.action.switchHybrid")}
                           </Button>
                         </Show>
                       </Show>
@@ -1726,7 +1793,7 @@ export function SettingsNetwork() {
                   </Show>
                 </section>
 
-                <Show when={selectedMode(page.machine) === "tor"}>
+                <Show when={selectedMode(page.machine) === "tor" || selectedMode(page.machine) === "hybrid"}>
                   <Show when={page.rotation}>
                     {(rotation) => (
                       <section class="settings-section" aria-label={t("settings.network.bridges.title")}>
@@ -1915,15 +1982,11 @@ export function SettingsNetwork() {
                       ? t(desktopWaitingKey(value.reason))
                       : value.status === "failed"
                         ? t(
-                            desktopMode() === "tor"
-                              ? "settings.network.desktop.tor.failedDescription"
-                              : "settings.network.desktop.failedDescription",
+                            `settings.network.desktop.${desktopPrefix() ? `${desktopPrefix()}.` : ""}failedDescription`,
                             { error: value.error ?? "" },
                           )
                         : t(
-                            desktopMode() === "tor"
-                              ? "settings.network.desktop.applied.tor"
-                              : "settings.network.desktop.applied",
+                            `settings.network.desktop.applied${desktopPrefix() ? `.${desktopPrefix()}` : ""}`,
                           )
                   }
                 >
@@ -1933,9 +1996,7 @@ export function SettingsNetwork() {
                   >
                     {value.status === "failed"
                       ? t(
-                          desktopMode() === "tor"
-                            ? "settings.network.desktop.tor.failed"
-                            : "settings.network.desktop.failed",
+                          `settings.network.desktop.${desktopPrefix() ? `${desktopPrefix()}.` : ""}failed`,
                         )
                       : value.status === "applied"
                         ? t("settings.network.desktop.appliedShort")

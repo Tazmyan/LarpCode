@@ -40,6 +40,8 @@ export function parseEgressState(value: unknown): LarpcodeEgressState | undefine
   const activeAt = optionalNumber(input.activeAt)
   const rotatedAt = optionalNumber(input.rotatedAt)
   const retryable = typeof input.retryable === "boolean" ? input.retryable : undefined
+  const warp = parseWarpEndpoint(input.warp)
+  const tor = parseTorEndpoint(input.tor)
   return {
     ...state,
     ...(step ? { step } : {}),
@@ -49,6 +51,48 @@ export function parseEgressState(value: unknown): LarpcodeEgressState | undefine
     ...(activeAt !== undefined ? { activeAt } : {}),
     ...(rotatedAt !== undefined ? { rotatedAt } : {}),
     ...(retryable !== undefined ? { retryable } : {}),
+    ...(warp ? { warp } : {}),
+    ...(tor ? { tor } : {}),
+  }
+}
+
+function endpointRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  // SAFETY: the guards above narrow the value to a plain object whose fields
+  // are validated individually below before being copied into the result.
+  // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
+  return value as Record<string, unknown>
+}
+
+function parseWarpEndpoint(value: unknown): LarpcodeEgressState["warp"] {
+  const input = endpointRecord(value)
+  if (!input) return undefined
+  const host = optionalString(input.host)
+  if (!host || typeof input.ready !== "boolean") return undefined
+  const httpPort = optionalNumber(input.httpPort)
+  const socksPort = optionalNumber(input.socksPort)
+  return {
+    host,
+    ready: input.ready,
+    ...(httpPort !== undefined ? { httpPort } : {}),
+    ...(socksPort !== undefined ? { socksPort } : {}),
+  }
+}
+
+function parseTorEndpoint(value: unknown): LarpcodeEgressState["tor"] {
+  const input = endpointRecord(value)
+  if (!input) return undefined
+  const host = optionalString(input.host)
+  if (!host || typeof input.ready !== "boolean") return undefined
+  const socksPort = optionalNumber(input.socksPort)
+  const httpPort = optionalNumber(input.httpPort)
+  const controlPort = optionalNumber(input.controlPort)
+  return {
+    host,
+    ready: input.ready,
+    ...(socksPort !== undefined ? { socksPort } : {}),
+    ...(httpPort !== undefined ? { httpPort } : {}),
+    ...(controlPort !== undefined ? { controlPort } : {}),
   }
 }
 
@@ -70,7 +114,7 @@ export function compactEgressLabel(state: LarpcodeEgressState | undefined, fallb
 export function describeEgressState(state: LarpcodeEgressState | undefined, fallbackMode = "direct"): string {
   if (!state) return `Network route is ${fallbackMode}.`
   if (state.mode === "direct" || state.phase === "off") return "Direct: no tunnel. Uses your normal connection."
-  const label = state.mode === "warp" ? "Cloudflare WARP" : "Tor"
+  const label = state.mode === "warp" ? "Cloudflare WARP" : state.mode === "hybrid" ? "Hybrid (WARP + Tor)" : "Tor"
   const parts = [`${label}: ${state.phase}`]
   if (state.exitIp) parts.push(`exit IP ${state.exitIp}`)
   if (state.step) parts.push(state.step)

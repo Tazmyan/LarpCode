@@ -1532,6 +1532,161 @@ describe("WARP protocol selection (MASQUE default)", () => {
   })
 })
 
+describe("hybrid WARP/Tor mode", () => {
+  const warpTunnel = {
+    dir: root,
+    configPath: path.join(root, "usque-config.json"),
+    pidFile: path.join(root, "usque.pid"),
+    logPath: path.join(root, "usque.log"),
+    httpPort: 43001,
+    username: "u",
+    password: "p",
+    httpUrl: "http://u:p@127.0.0.1:43001",
+    exitIp: "203.0.113.5",
+  }
+  const torTunnel = {
+    dir: root,
+    torrcPath: path.join(root, "torrc"),
+    pidFile: path.join(root, "tor.pid"),
+    logPath: path.join(root, "tor.log"),
+    cookiePath: path.join(root, "control_auth_cookie"),
+    socksPort: 42001,
+    controlPort: 42002,
+    httpPort: 42003,
+    socksUrl: "socks5://127.0.0.1:42001",
+    httpUrl: "http://127.0.0.1:42003",
+    exitIp: "198.51.100.8",
+  }
+
+  test("starts degraded when WARP fails but Tor succeeds, and reports why WARP failed", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      setupMasque: async () => ({
+        ok: false as const,
+        step: "register",
+        error: "usque register failed (429)",
+      }),
+      setupTor: async () => ({ ok: true as const, tunnel: torTunnel }),
+    })
+
+    const result = await service.applyEgressMode("hybrid")
+    expect(result.ok).toBe(true)
+    expect(result.state).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: torTunnel.exitIp,
+      tor: { host: "127.0.0.1", socksPort: 42001, httpPort: 42003, controlPort: 42002, ready: true },
+    })
+    expect((result.state as { warp?: unknown }).warp).toBeUndefined()
+    expect(result.state.error).toContain("WARP: usque register failed (429)")
+    expect(result.state.error).toContain("Try switching the WARP protocol to WireGuard")
+    const descriptor = service.getClientDescriptor()
+    expect(descriptor).toMatchObject({ mode: "hybrid", ready: true })
+    expect(descriptor.warp).toBeUndefined()
+    expect(descriptor.tor?.httpUrl).toBe(torTunnel.httpUrl)
+  })
+
+  test("testEgress degrades only the failed WARP tunnel and keeps Tor serving", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    let warpStops = 0
+    let torStops = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {
+        warpStops += 1
+      },
+      stopTor: async () => {
+        torStops += 1
+      },
+      setupMasque: async () => ({ ok: true as const, tunnel: warpTunnel }),
+      setupTor: async () => ({ ok: true as const, tunnel: torTunnel }),
+      waitForWarpTrace: async () => ({ ok: false as const, error: "trace probe timed out" }),
+      probeTorExit: async () => ({ ok: true as const, ip: "198.51.100.9" }),
+    })
+    expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
+    warpStops = 0
+    torStops = 0
+
+    const result = await service.testEgress()
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe("WARP: trace probe timed out")
+    expect(result.state).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: "198.51.100.9",
+      error: "WARP: trace probe timed out",
+      tor: { host: "127.0.0.1", socksPort: 42001, httpPort: 42003, ready: true },
+    })
+    expect((result.state as { warp?: unknown }).warp).toBeUndefined()
+    expect(warpStops).toBe(1)
+    expect(torStops).toBe(0)
+    const descriptor = service.getClientDescriptor()
+    expect(descriptor).toMatchObject({ mode: "hybrid", ready: true })
+    expect(descriptor.warp).toBeUndefined()
+    expect(descriptor.tor?.httpUrl).toBe(torTunnel.httpUrl)
+  })
+
+  test("rotation records a partial failure while keeping the surviving tunnel", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    const torAfter = "198.51.100.9"
+    let torRotations = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      setupMasque: async () => ({ ok: true as const, tunnel: warpTunnel }),
+      setupTor: async () => ({ ok: true as const, tunnel: torTunnel }),
+      rotateMasque: async () => ({
+        status: "failed" as const,
+        step: "same-ip",
+        error: "WARP returned the same egress address as before rotation.",
+        ip_before: warpTunnel.exitIp,
+        steps: [],
+      }),
+      rotateTor: async () => {
+        torRotations += 1
+        return {
+          status: "rotated" as const,
+          ip_before: torTunnel.exitIp,
+          ip_after: torAfter,
+          steps: ["new identity"],
+        }
+      },
+      probeTorExit: async () => ({ ok: true as const, ip: "198.51.100.10" }),
+      waitForWarpTrace: async () => ({ ok: false as const, error: "trace down" }),
+    })
+    expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
+
+    const outcome = await service.rotateEgress(undefined, { manual: true })
+    expect(torRotations).toBe(1)
+    expect(outcome).toMatchObject({
+      status: "failed",
+      mode: "hybrid",
+      ip_before: warpTunnel.exitIp,
+      ip_after: torAfter,
+      step: "same-ip",
+    })
+    expect(outcome.error).toContain("WARP: WARP returned the same egress address as before rotation.")
+    expect(outcome.error).toContain("Try switching the WARP protocol to WireGuard")
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: torAfter,
+      error: outcome.error,
+      tor: { exitIp: torAfter },
+    })
+    expect(state.getEgressSnapshot().warp).toBeUndefined()
+    expect(state.getEgressSnapshot().lastRotation).toMatchObject({
+      status: "failed",
+      ipBefore: warpTunnel.exitIp,
+      ipAfter: torAfter,
+    })
+  })
+})
+
 describe("egress watchdog", () => {
   const warpSnapshot = {
     mode: "warp" as const,

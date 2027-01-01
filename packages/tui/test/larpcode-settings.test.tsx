@@ -126,7 +126,7 @@ const profiles = [
 ]
 
 type RenderOptions = {
-  egress?: "direct" | "warp" | "tor"
+  egress?: "direct" | "warp" | "tor" | "hybrid"
   reset?: Record<string, unknown>
   messages?: unknown[]
 }

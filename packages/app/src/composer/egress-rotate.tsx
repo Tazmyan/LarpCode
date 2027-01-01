@@ -76,7 +76,7 @@ export function LarpcodeEgressRotate() {
   }
 
   const busy = () => isRotating(page.rotate)
-  const tunnelMode = () => egressMode() === "warp" || egressMode() === "tor"
+  const tunnelMode = () => egressMode() === "warp" || egressMode() === "tor" || egressMode() === "hybrid"
   const direct = () => egressMode() === "direct"
   const disabled = () => !tunnelMode() || busy()
   const label = () =>

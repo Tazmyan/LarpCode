@@ -176,6 +176,14 @@ export function statusView(snapshot: Snapshot): {
       return { key: "settings.network.status.failed", tone: "danger" }
     return { key: "settings.network.status.starting", tone: "warning" }
   }
+  if (snapshot.mode === "hybrid") {
+    if (snapshot.phase === "ready") return { key: "settings.network.status.hybridReady", params: { ip }, tone: "accent" }
+    if (snapshot.phase === "active")
+      return { key: "settings.network.status.hybridActive", params: { ip }, tone: "accent" }
+    if (snapshot.phase === "failed" || snapshot.phase === "off")
+      return { key: "settings.network.status.hybridFailed", tone: "danger" }
+    return { key: "settings.network.status.hybridStarting", tone: "warning" }
+  }
   if (snapshot.phase === "ready") return { key: "settings.network.status.torReady", params: { ip }, tone: "accent" }
   if (snapshot.phase === "active") return { key: "settings.network.status.torActive", params: { ip }, tone: "accent" }
   if (snapshot.phase === "failed" || snapshot.phase === "off")
@@ -228,7 +236,13 @@ export function routeReasonView(reason: string): string {
 
 /** i18n key for a route preview's route name. */
 export function routeNameView(route: string | undefined): string {
-  return route === "warp" ? "settings.network.route.warp" : route === "tor" ? "settings.network.route.tor" : "settings.network.route.direct"
+  return route === "warp"
+    ? "settings.network.route.warp"
+    : route === "tor"
+      ? "settings.network.route.tor"
+      : route === "hybrid"
+        ? "settings.network.route.hybrid"
+        : "settings.network.route.direct"
 }
 
 /** A readiness item's fix hint maps to the action button that resolves it. */

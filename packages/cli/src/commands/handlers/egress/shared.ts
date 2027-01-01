@@ -187,7 +187,9 @@ export function renderLocal(report: LocalReport): string {
     row("server", "not running"),
     row("settings", report.settingsPath),
   ]
-  if (report.mode === "warp" && report.protocol) lines.push(row("protocol", report.protocol))
+  if ((report.mode === "warp" || report.mode === "hybrid") && report.protocol) {
+    lines.push(row("protocol", report.protocol))
+  }
   if (report.proxy) lines.push(row("proxy", report.proxy))
   for (const dependency of report.dependencies) {
     lines.push(row(dependency.name, dependency.installed ? dependency.detail : `MISSING · ${dependency.detail}`))

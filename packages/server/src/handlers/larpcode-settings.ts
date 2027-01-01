@@ -124,7 +124,7 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
             input.egress !== "hybrid"
           )
             return HttpServerResponse.jsonUnsafe(
-              { ok: false, error: "egress must be direct, warp, or tor" },
+              { ok: false, error: "egress must be direct, warp, tor, or hybrid" },
               { status: 400 },
             )
           patch.egress = input.egress

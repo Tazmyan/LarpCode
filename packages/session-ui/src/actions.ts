@@ -40,7 +40,7 @@ export type SessionUserActions = {
   /** Opens the model picker, which a budget notice offers when a budget pauses the model in use. */
   chooseModel?: () => void
   /** The connected server's egress mode. A free-limit refusal in Direct mode offers switching to WARP. */
-  egressMode?: "direct" | "warp" | "tor"
+  egressMode?: "direct" | "warp" | "tor" | "hybrid"
   /** Opens Network settings, where the free-limit WARP hint sends a Direct-mode user. */
   openNetworkSettings?: () => void
   /** Resends this refused user prompt once with the current model. User-clicked only; no automatic retry. */

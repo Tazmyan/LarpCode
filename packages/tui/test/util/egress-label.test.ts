@@ -23,6 +23,25 @@ test("egress state parser accepts public state and rejects malformed payloads", 
   expect(parseEgressState({ mode: "warp", phase: "paused" })).toBeUndefined()
   expect(parseEgressState(null)).toBeUndefined()
   expect(parseEgressState("warp")).toBeUndefined()
+  expect(
+    parseEgressState({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: "203.0.113.5",
+      warp: { host: "127.0.0.1", httpPort: 48000, ready: true, extra: true },
+      tor: { host: "127.0.0.1", socksPort: 42000, httpPort: 42001, ready: true },
+    }),
+  ).toEqual({
+    mode: "hybrid",
+    phase: "ready",
+    exitIp: "203.0.113.5",
+    warp: { host: "127.0.0.1", httpPort: 48000, ready: true },
+    tor: { host: "127.0.0.1", socksPort: 42000, httpPort: 42001, ready: true },
+  })
+  expect(parseEgressState({ mode: "hybrid", phase: "failed", tor: { host: "127.0.0.1" } })).toEqual({
+    mode: "hybrid",
+    phase: "failed",
+  })
 })
 
 test("describe egress state mentions mode, phase, ip, and failures", () => {
@@ -35,5 +54,8 @@ test("describe egress state mentions mode, phase, ip, and failures", () => {
   )
   expect(describeEgressState({ mode: "tor", phase: "failed", error: "bootstrap timeout" })).toBe(
     "Tor: failed · bootstrap timeout",
+  )
+  expect(describeEgressState({ mode: "hybrid", phase: "ready", exitIp: "203.0.113.5" })).toBe(
+    "Hybrid (WARP + Tor): ready · exit IP 203.0.113.5",
   )
 })

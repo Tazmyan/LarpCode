@@ -501,7 +501,7 @@ export function isFile(file: string): boolean {
   }
 }
 
-export type DependencyMode = "direct" | "warp" | "tor" | "unknown"
+export type DependencyMode = "direct" | "warp" | "tor" | "hybrid" | "unknown"
 
 export type DependencyFailureInput = {
   readonly mode?: string
@@ -523,6 +523,7 @@ export type DependencyNotice = {
 export function requiredDependencies(mode: string | undefined, protocol: WarpProtocol = "wireguard"): EgressDependencyID[] {
   if (mode === "warp") return protocol === "masque" ? ["usque"] : ["wireproxy", "wgcf"]
   if (mode === "tor") return ["tor"]
+  if (mode === "hybrid") return protocol === "masque" ? ["usque", "tor"] : ["wireproxy", "wgcf", "tor"]
   return []
 }
 
@@ -562,7 +563,8 @@ export function isDependencyFailure(
 }
 
 function modeFromFailure(input: DependencyFailureInput, error: string): DependencyMode {
-  if (input.mode === "direct" || input.mode === "warp" || input.mode === "tor") return input.mode
+  if (input.mode === "direct" || input.mode === "warp" || input.mode === "tor" || input.mode === "hybrid")
+    return input.mode
   const text = `${input.step ?? ""} ${error}`.toLowerCase()
   if (text.includes("install-tor") || /\btor\b/.test(text)) return "tor"
   if (text.includes("wireproxy") || text.includes("wgcf") || text.includes("usque") || text.includes("warp")) return "warp"
@@ -604,7 +606,14 @@ export function dependencyFailureNotice(
   const ids = missing
     .map((dependency) => dependency.id)
     .filter((id): id is EgressDependencyID => id !== "impersonate")
-  const modeLabel = mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : undefined
+  const modeLabel =
+    mode === "warp"
+      ? "Cloudflare WARP"
+      : mode === "tor"
+        ? "Tor"
+        : mode === "hybrid"
+          ? "Hybrid (WARP + Tor)"
+          : undefined
   const message =
     names.length === 0
       ? modeLabel

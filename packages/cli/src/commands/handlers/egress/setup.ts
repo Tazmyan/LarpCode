@@ -13,13 +13,17 @@ const handler = Effect.fn("cli.egress.setup")(function* () {
   const mode = settings.egress
   const protocol = settings.warpProtocol
   if (mode === "direct") {
-    return yield* Effect.fail(new Error("Select Cloudflare WARP or Tor first: larpcode egress mode warp|tor"))
+    return yield* Effect.fail(
+      new Error("Select Cloudflare WARP, Tor, or Hybrid first: larpcode egress mode warp|tor|hybrid"),
+    )
   }
   const target = yield* discover()
 
   if (!target) {
-    const protocolLabel = mode === "warp" ? ` (${protocol})` : ""
-    write(`${mode === "tor" ? "Installing Tor dependencies" : "Installing WARP dependencies"} for mode ${mode}${protocolLabel}.`)
+    const protocolLabel = mode === "warp" || mode === "hybrid" ? ` (${protocol})` : ""
+    const label =
+      mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid (WARP + Tor)" : "WARP"
+    write(`Installing ${label} dependencies for mode ${mode}${protocolLabel}.`)
     const ids: EgressDependencyID[] = requiredDependencies(mode, protocol)
     for (const id of ids) {
       const result = yield* attempt(() =>

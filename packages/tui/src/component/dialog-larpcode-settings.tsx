@@ -56,7 +56,9 @@ const egressScope = (mode: LarpcodeEgress) =>
     ? "No tunnel. Uses your normal connection."
     : mode === "warp"
       ? "All LarpCode requests use WARP. Other apps are not affected. Stops when LarpCode closes."
-      : "Only opencode.ai requests use Tor. Other LarpCode traffic is direct."
+      : mode === "hybrid"
+        ? "Runs WARP and Tor together. WARP carries traffic while Tor stays available as a failover for opencode.ai."
+        : "Only opencode.ai requests use Tor. Other LarpCode traffic is direct."
 
 const matchesModel = (profile: LarpcodeProfile, model: { providerID: string; modelID: string } | undefined) => {
   if (!model || profile.scope !== "model") return false
@@ -122,7 +124,11 @@ export function DialogLarpcodeSettings() {
           ? protocol === "wireguard"
             ? ["wireproxy", "wgcf"]
             : ["usque"]
-          : []
+          : mode === "hybrid"
+            ? protocol === "wireguard"
+              ? ["wireproxy", "wgcf", "tor"]
+              : ["usque", "tor"]
+            : []
     const requiredMissing = missing.filter((dependency) => requiredIds.includes(dependency.id))
 
     if (missing.length > 0) {
@@ -223,13 +229,15 @@ export function DialogLarpcodeSettings() {
         category: "Network",
         value: "egress",
         description: `${egressName(data.settings.egress)}${
-          data.settings.egress === "warp" ? ` (${warpProtocolLabel(protocol)})` : ""
+          data.settings.egress === "warp" || data.settings.egress === "hybrid"
+            ? ` (${warpProtocolLabel(protocol)})`
+            : ""
         }: ${egressScope(data.settings.egress)}${sourceNote(data.sources.egress)}`,
         keywords: "network egress route direct warp tor proxy socks vpn ip",
         footer: egressName(data.settings.egress),
         choice: true,
       },
-      ...(data.settings.egress === "warp"
+      ...(data.settings.egress === "warp" || data.settings.egress === "hybrid"
         ? [
             {
               title: "WARP protocol",
@@ -265,7 +273,9 @@ export function DialogLarpcodeSettings() {
             ? "Install network dependencies"
             : mode === "warp"
               ? `Set up Cloudflare WARP (${warpProtocolLabel(protocol)})`
-              : "Set up Tor",
+              : mode === "hybrid"
+                ? `Set up Hybrid (WARP + Tor, ${warpProtocolLabel(protocol)})`
+                : "Set up Tor",
           category: "Network",
           value: "egressSetup",
           description: missingDependencies
@@ -273,9 +283,13 @@ export function DialogLarpcodeSettings() {
                 .map((dependency) => dependency.name)
                 .join(", ")}, then start the selected tunnel.`
             : `Start the selected ${
-                mode === "warp" ? `WARP (${warpProtocolLabel(protocol)})` : "Tor"
+                mode === "warp"
+                  ? `WARP (${warpProtocolLabel(protocol)})`
+                  : mode === "hybrid"
+                    ? `Hybrid (WARP + Tor, ${warpProtocolLabel(protocol)})`
+                    : "Tor"
               } tunnel again and verify it is ready.`,
-          keywords: "setup install retry network tunnel dependencies masque wireguard usque",
+          keywords: "setup install retry network tunnel dependencies masque wireguard usque hybrid",
           footer: "run",
           open: true,
         },
@@ -289,13 +303,15 @@ export function DialogLarpcodeSettings() {
           open: true,
         },
         {
-          title: mode === "warp" ? "Rotate IP" : "Rotate circuit",
+          title: mode === "warp" ? "Rotate IP" : mode === "hybrid" ? "Rotate both" : "Rotate circuit",
           category: "Network",
           value: "egressRotate",
           description:
             mode === "warp"
               ? "Generate a new WARP identity and verify the new exit IP."
-              : "Ask Tor for a new circuit and verify the new exit IP.",
+              : mode === "hybrid"
+                ? "Rotate the WARP identity and Tor circuit, then verify the new exit IPs."
+                : "Ask Tor for a new circuit and verify the new exit IP.",
           keywords: "rotate change ip circuit neonnym network tunnel",
           footer: "run",
           open: true,
@@ -400,7 +416,8 @@ export function DialogLarpcodeSettings() {
       title: "Reset usage limits",
       category: "Usage",
       value: "resetUsage",
-      description: "Clear local usage totals and free-limit cooldowns. Rotates WARP or Tor when selected. Sessions are kept.",
+      description:
+        "Clear local usage totals and free-limit cooldowns. Rotates WARP, Tor, or both when selected. Sessions are kept.",
       keywords: "reset usage limits counters spend cooldown",
       footer: "reset",
       open: true,
@@ -737,7 +754,11 @@ export function DialogLarpcodeSettings() {
     const rotates = selectedEgress !== "direct"
     const message = rotates
       ? `Clear local usage totals and free-limit cooldowns, and rotate ${rotationModeLabel(selectedEgress)} (${
-          selectedEgress === "warp" ? "new WARP registration" : "new Tor circuit"
+          selectedEgress === "warp"
+            ? "new WARP registration"
+            : selectedEgress === "hybrid"
+              ? "new WARP identity and Tor circuit"
+              : "new Tor circuit"
         })? Sessions and projects are kept.`
       : "Clear local usage totals and free-limit cooldowns? Sessions are kept."
     dialog.replace(() => (

@@ -322,7 +322,7 @@ describe("LarpCode settings", () => {
   })
 
   test("rejects invalid writes and persists valid values with the cap floored", () => {
-    expect(() => settings.set({ egress: "bogus" as "warp" })).toThrow("egress must be direct, warp, or tor")
+    expect(() => settings.set({ egress: "bogus" as "warp" })).toThrow("egress must be direct, warp, tor, or hybrid")
     expect(() => settings.set({ autoRotateMaxPerHour: 0 })).toThrow("at least 1")
     expect(() => settings.set({ autoRotateMaxPerHour: Number.NaN })).toThrow("at least 1")
     expect(() => settings.set({ autoRotateMaxPerHour: Number.POSITIVE_INFINITY })).toThrow("at least 1")
