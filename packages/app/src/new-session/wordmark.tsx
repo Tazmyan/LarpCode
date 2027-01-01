@@ -1,4 +1,5 @@
 import { Logo } from "@opencode/ui/logo"
+import { LETTERS } from "@opencode/ui/wordmark/letters"
 import { prefersReducedMotion } from "@opencode/ui/motion"
 import { type Accessor, createEffect, For, onCleanup, onMount, Show } from "solid-js"
 import { PinSound } from "./pin-sound"
@@ -16,6 +17,9 @@ import {
 } from "./wordmark-machine"
 import "./wordmark.css"
 
+// Each letter in the 234×42 logo viewBox, with its counter shadow, stem, and bottom-centre pivot.
+// Shared with the static wordmark and Logo through `@opencode/ui/wordmark/letters`.
+// Lodger geometry, in the logo's 234×42 viewBox units. The lodger is drawn from its bottom centre.
 export const LODGER_GEOMETRY = {
   viewBox: { width: 234, height: 42 },
   hole: { x: 162, y: 15 },
@@ -28,72 +32,19 @@ export const LODGER_GEOMETRY = {
   home: 246,
 } as const
 
-// Each letter in the 234×42 logo viewBox, with its counter shadow, stem, and bottom-centre pivot.
-const LETTERS = [
-  {
-    cx: 12,
-    weak: "M18 30H6V18H18V30Z",
-    fill: "var(--icon-base)",
-    stem: "M18 12H6V30H18V12ZM24 36H0V6H24V36Z",
-  },
-  {
-    cx: 42,
-    weak: "M48 30H36V18H48V30Z",
-    fill: "var(--icon-base)",
-    stem: "M36 30H48V12H36V30ZM54 36H36V42H30V6H54V36Z",
-  },
-  {
-    cx: 72,
-    weak: "M84 24V30H66V24H84Z",
-    fill: "var(--icon-base)",
-    stem: "M84 24H66V30H84V36H60V6H84V24ZM66 18H78V12H66V18Z",
-  },
-  {
-    cx: 102,
-    weak: "M108 36H96V18H108V36Z",
-    fill: "var(--icon-base)",
-    stem: "M108 12H96V36H90V6H108V12ZM114 36H108V12H114V36Z",
-  },
-  {
-    cx: 132,
-    weak: "M144 30H126V18H144V30Z",
-    fill: "var(--icon-strong-base)",
-    stem: "M144 12H126V30H144V36H120V6H144V12Z",
-  },
-  {
-    cx: 162,
-    weak: "M168 30H156V18H168V30Z",
-    fill: "var(--icon-strong-base)",
-    stem: "M168 12H156V30H168V12ZM174 36H150V6H174V36Z",
-  },
-  {
-    cx: 192,
-    weak: "M198 30H186V18H198V30Z",
-    fill: "var(--icon-strong-base)",
-    stem: "M198 12H186V30H198V12ZM204 36H180V6H198V0H204V36Z",
-  },
-  {
-    cx: 222,
-    weak: "M234 24V30H216V24H234Z",
-    fill: "var(--icon-strong-base)",
-    stem: "M216 12V18H228V12H216ZM234 24H216V30H234V36H210V6H234V24Z",
-  },
-] as const
+const W = LODGER_GEOMETRY.viewBox.width
 
-// Lodger geometry, in the logo's 234×42 viewBox units. The lodger is drawn from its bottom centre.
-const W = 234
+const H = LODGER_GEOMETRY.viewBox.height
 
-const H = 42
+const HOLE = LODGER_GEOMETRY.hole
 
-const HOLE = { x: 222, y: 15 }
+const REST = LODGER_GEOMETRY.rest
 
-const REST = { x: 222, y: 21 }
+const PIN_SLOT = LODGER_GEOMETRY.pinSlot
 
-const PIN_SLOT = { x: 226.5, y: 10.5 }
+const GROUND = LODGER_GEOMETRY.ground
 
-const GROUND = 36
-
-const HOME = 246
+const HOME = LODGER_GEOMETRY.home
 
 const SLIP = 60
 
@@ -161,7 +112,7 @@ type Parts = {
 
 /**
  * Reserves the wordmark's space. With `pins`, `NewSessionPinBoard` draws the logo into it. Otherwise it shows
- * the flat logo, and something lives in the top counter of the final "e".
+ * the flat logo, and something lives in the top counter of the "O".
  */
 export function NewSessionWordmark(props: {
   ref: (element: HTMLDivElement) => void
@@ -204,9 +155,9 @@ export function NewSessionWordmark(props: {
 }
 
 /**
- * Eyes peek out of the "e" when the pointer comes near. Dragging them pulls the lodger and a single corner pin
+ * Eyes peek out of the "O" when the pointer comes near. Dragging them pulls the lodger and a single corner pin
  * out on a stretchy neck; pull far enough and that pin triggers an elastic 3D pull-wave across the wordmark.
- * Dragging the lodger back into the "e" hole reels all the pins back into the flat wordmark.
+ * Dragging the lodger back into the "O" counter reels all the pins back into the flat wordmark.
  */
 function WordmarkLodger(props: {
   box: HTMLDivElement
@@ -253,13 +204,13 @@ function WordmarkLodger(props: {
                   <path d={item.weak} fill="var(--icon-weak-base)" />
                   <path d={item.stem} fill={item.fill} />
                 </g>
-                <Show when={i() === 7}>
+                <Show when={i() === LODGER_GEOMETRY.letterIndex}>
                   <rect
                     ref={notch}
-                    x="224.6"
-                    y="8.6"
-                    width="3.8"
-                    height="3.8"
+                    x={`${LODGER_GEOMETRY.notch.x}`}
+                    y={`${LODGER_GEOMETRY.notch.y}`}
+                    width={`${LODGER_GEOMETRY.notch.size}`}
+                    height={`${LODGER_GEOMETRY.notch.size}`}
                     fill="var(--v2-background-bg-base)"
                     style={{ opacity: 0 }}
                   />
@@ -329,7 +280,7 @@ function mountLodger(
 
   const poses: LetterPose[] = LETTERS.map(() => ({ x: 0, y: 0, sx: 1, sy: 1, opacity: 1 }))
 
-  const c = {
+  const c: Record<string, number> = {
     now: 0,
     t0: 0,
     x: REST.x,
@@ -361,12 +312,18 @@ function mountLodger(
     arc: 10,
   }
 
-  const pointer = { x: HOLE.x, y: HOLE.y, inside: false, downX: HOLE.x, downY: HOLE.y }
+  const pointer: { x: number; y: number; inside: boolean; downX: number; downY: number } = {
+    x: HOLE.x,
+    y: HOLE.y,
+    inside: false,
+    downX: HOLE.x,
+    downY: HOLE.y,
+  }
   const impacts: { at: number; amp: number }[] = []
   const timers = { raf: 0, blink: 0, last: 0 }
   const panel = parts.box.closest<HTMLElement>('[data-component="new-session"]') ?? document.documentElement
   // The lodger's screen rect, read on resize and pointer entry so pointer moves never force a layout.
-  const rect = { left: 0, top: 0, scale: 1, px: 0, py: 0 }
+  const rect: { left: number; top: number; scale: number; px: number; py: number } = { left: 0, top: 0, scale: 1, px: 0, py: 0 }
 
   // The composer, in lodger units while carrying; dropping the lodger on it starts the brick breaker.
   const drop: DropTarget = { el: undefined, l: 0, t: 0, r: 0, b: 0 }
@@ -441,7 +398,7 @@ function mountLodger(
     measure()
   }
 
-  // Moves the interactive hit box between the "e" counter (when hidden) and HOME (when perched beside the board).
+  // Moves the interactive hit box between the "O" counter (when hidden) and HOME (when perched beside the board).
   const placeGrip = (where: string) => {
     if (where === "none") {
       parts.grip.style.display = "none"
@@ -450,7 +407,7 @@ function mountLodger(
     }
 
     parts.grip.style.display = ""
-    const box = where === "hidden" ? { x: 213, y: 8, w: 18, h: 14 } : { x: 234, y: 18, w: 24, h: 24 }
+    const box = where === "hidden" ? LODGER_GEOMETRY.grip : { x: 234, y: 18, w: 24, h: 24 }
     parts.grip.style.left = `${(box.x / W) * 100}%`
     parts.grip.style.top = `${(box.y / H) * 100}%`
     parts.grip.style.width = `${(box.w / W) * 100}%`
@@ -524,10 +481,10 @@ function mountLodger(
     c.pinY = lerp(PIN_SLOT.y, c.y - 11, clamp01(out / 7))
     c.pinRot = (c.x - REST.x) * 2.5
     c.pinScale = 1 + stress * 0.35
-    poses[7].x = (c.x - REST.x) * 0.12
-    poses[7].y = (c.y - REST.y) * 0.12
-    poses[7].sx = 1 + stress * 0.05
-    poses[7].sy = 1 + stress * 0.05
+    poses[LODGER_GEOMETRY.letterIndex].x = (c.x - REST.x) * 0.12
+    poses[LODGER_GEOMETRY.letterIndex].y = (c.y - REST.y) * 0.12
+    poses[LODGER_GEOMETRY.letterIndex].sx = 1 + stress * 0.05
+    poses[LODGER_GEOMETRY.letterIndex].sy = 1 + stress * 0.05
   }
 
   const snapIn = (dt: number) => {
@@ -612,7 +569,7 @@ function mountLodger(
     { at: 1.95, run: () => blinkOnce() },
   ]
 
-  // Pulling one single pin out of the "e" triggers an elastic 3D pull-wave that pops every pin out toward
+  // Pulling one single pin out of the "O" triggers an elastic 3D pull-wave that pops every pin out toward
   // the viewer from right to left, then the lodger hops up to slot its starter pin back in.
   const show = (t: number, cue: number) => {
     const reached = runCues(showCues, cue, t)
@@ -665,7 +622,7 @@ function mountLodger(
 
     if (t < 1.35) {
       const u = seg(t, 1.05, 1.35)
-      c.x = lerp(HOME, 233, easeInOut(u))
+      c.x = lerp(HOME, 173, easeInOut(u))
       c.y = lerp(GROUND, 18, easeOut(u)) - Math.sin(Math.PI * u) * 7
       c.pinX = lerp(HOME, PIN_SLOT.x, easeInOut(u))
       c.pinY = lerp(GROUND - 12.5, PIN_SLOT.y, easeInOut(u))
@@ -676,7 +633,7 @@ function mountLodger(
     }
 
     const u = seg(t, 1.35, 1.72)
-    c.x = lerp(233, HOME, easeInOut(u))
+    c.x = lerp(173, HOME, easeInOut(u))
     c.y = lerp(18, GROUND, u) - Math.sin(Math.PI * u) * 10
     c.squint = t > 1.72 ? 0.35 : 1
   }
@@ -703,7 +660,7 @@ function mountLodger(
     scheduleBlink()
   }
 
-  // Carrying the lodger from HOME: dangles under the pointer and looks toward the "e" hole.
+  // Carrying the lodger from HOME: dangles under the pointer and looks toward the "O" counter.
   const dragCarry = (dt: number, wasOver: boolean) => {
     const dx = pointer.x - pointer.downX
     const dy = pointer.y - pointer.downY
@@ -823,8 +780,8 @@ function mountLodger(
     { at: 1.14, run: () => blinkOnce() },
   ]
 
-  // Reverse sequence: the lodger hops into the "e" hole, grabs the corner pin, and reels all 800 pins
-  // from left ("o") back into the "e" before tucking itself back inside.
+  // Reverse sequence: the lodger hops into the "O" counter, grabs the corner pin, and reels all 800 pins
+  // from left ("L") back into the "O" before tucking itself back inside.
   const pack = (t: number, cue: number) => {
     const reached = runCues(packCues, cue, t)
 
@@ -844,7 +801,7 @@ function mountLodger(
       p.y = 0
     })
 
-    // Hops from the cursor into the "e" counter and grabs the corner starter pin while any loose pins fly home.
+    // Hops from the cursor into the "O" counter and grabs the corner starter pin while any loose pins fly home.
     if (t < 0.3) {
       const u = t / 0.3
       c.x = lerp(c.fromX, REST.x, easeOut(u))
@@ -865,7 +822,7 @@ function mountLodger(
       return
     }
 
-    // Reels the wave in from "o" -> "e" while holding the corner pin.
+    // Reels the wave in from "L" -> "O" while holding the corner pin.
     if (t < 0.9) {
       const u = seg(t, 0.3, 0.9)
       const tug = Math.sin(u * Math.PI * 3)
@@ -887,7 +844,7 @@ function mountLodger(
       return
     }
 
-    // Slots the corner pin flush and sinks back into the "e" hole.
+    // Slots the corner pin flush and sinks back into the "O" counter.
     const u = seg(t, 0.9, 1.14)
     c.x = REST.x
     c.y = lerp(REST.y - 1, REST.y, easeOut(u))
@@ -1066,7 +1023,7 @@ function mountLodger(
     pointer.inside = true
   }
 
-  // Pointer moves only schedule a frame when the lodger visibly changes; far from the "e" they do nothing.
+  // Pointer moves only schedule a frame when the lodger visibly changes; far from the "O" they do nothing.
   const onMove = (event: PointerEvent) => {
     toUnits(event)
     c.near = clamp01((24 - Math.hypot(pointer.x - HOLE.x, pointer.y - HOLE.y)) / 14)

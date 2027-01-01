@@ -68,6 +68,32 @@ describe("service options", () => {
     )
   })
 
+  test("scans the registration directory for channel-specific service files", () => {
+    const previous = process.env.XDG_STATE_HOME
+    const state = mkdtempSync(path.join(tmpdir(), "opencode-service-state-"))
+    dirs.push(state)
+    try {
+      process.env.XDG_STATE_HOME = state
+      const defaulted = ServiceOptions.ensure({
+        cli: { command: ["opencode"] },
+        isolated: false,
+        onStart: () => undefined,
+      })
+      expect(defaulted.directory).toBe(path.join(state, "opencode"))
+
+      const explicit = ServiceOptions.ensure({
+        cli: { command: ["opencode"] },
+        file: path.join(state, "opencode", "service-local.json"),
+        isolated: false,
+        onStart: () => undefined,
+      })
+      expect(explicit.directory).toBe(path.join(state, "opencode"))
+    } finally {
+      if (previous === undefined) delete process.env.XDG_STATE_HOME
+      else process.env.XDG_STATE_HOME = previous
+    }
+  })
+
   test("the spawned service starts with the saved environment", async () => {
     const service = setup("service.json", JSON.stringify(saved))
     const output = path.join(service.root, "started.json")

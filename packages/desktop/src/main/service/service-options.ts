@@ -17,6 +17,12 @@ export function ensure(input: {
 }): EnsureOptions {
   return {
     file: input.file,
+    // Scan the registration's directory too: the bundled CLI can register under a channel-specific
+    // name (such as service-prod.json) while the desktop expects service.json, and without this the
+    // desktop polls a file the CLI never writes while a healthy service is already running.
+    directory: input.file
+      ? path.dirname(input.file)
+      : path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state"), "opencode"),
     version: input.version,
     // Bun reads startup variables such as NODE_EXTRA_CA_CERTS only when the process starts, so the saved environment
     // goes into the spawn; the service applying it to its own process.env later is too late for the trust store.

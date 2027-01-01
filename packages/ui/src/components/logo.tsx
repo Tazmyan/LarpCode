@@ -1,4 +1,16 @@
-import { type ComponentProps } from "solid-js"
+import { For, type ComponentProps } from "solid-js"
+import { LETTERS } from "../typography/wordmark/letters"
+
+// LarpCode wordmark glyph set.
+//
+// Eight letters - L A R P C O D E - on the shared 234x42 viewBox with the
+// animated wordmark. Glyph geometry lives in `typography/wordmark/letters.ts`
+// so the static Logo, splash, lodger animation, and pin board all share one
+// source of truth. The weak paths render under the stems with
+// --icon-weak-base so counters cast a shadow the same way the old OPENCODE
+// wordmark did.
+//
+// The lodger lives in the top counter of the `O` (index 5, centre 162, 15).
 
 export const Mark = (props: { class?: string }) => {
   return (
@@ -9,8 +21,7 @@ export const Mark = (props: { class?: string }) => {
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
     >
-      <path data-slot="logo-logo-mark-shadow" d="M12 16H4V8H12V16Z" fill="var(--icon-weak-base)" />
-      <path data-slot="logo-logo-mark-o" d="M12 4H4V16H12V4ZM16 20H0V0H16V20Z" fill="var(--icon-strong-base)" />
+      <path data-slot="logo-mark-l" d="M0 0H6V14H0ZM0 14H16V20H0Z" fill="var(--icon-strong-base)" />
     </svg>
   )
 }
@@ -25,8 +36,7 @@ export const Splash = (props: Pick<ComponentProps<"svg">, "ref" | "class">) => {
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
     >
-      <path d="M60 80H20V40H60V80Z" fill="var(--icon-base)" />
-      <path d="M60 20H20V80H60V20ZM80 100H0V0H80V100Z" fill="var(--icon-strong-base)" />
+      <path data-slot="logo-splash-l" d="M0 0H24V76H0ZM0 76H80V100H0Z" fill="var(--icon-strong-base)" />
     </svg>
   )
 }
@@ -39,24 +49,14 @@ export const Logo = (props: { class?: string }) => {
       fill="none"
       classList={{ [props.class ?? ""]: !!props.class }}
     >
-      <g>
-        <path d="M18 30H6V18H18V30Z" fill="var(--icon-weak-base)" />
-        <path d="M18 12H6V30H18V12ZM24 36H0V6H24V36Z" fill="var(--icon-base)" />
-        <path d="M48 30H36V18H48V30Z" fill="var(--icon-weak-base)" />
-        <path d="M36 30H48V12H36V30ZM54 36H36V42H30V6H54V36Z" fill="var(--icon-base)" />
-        <path d="M84 24V30H66V24H84Z" fill="var(--icon-weak-base)" />
-        <path d="M84 24H66V30H84V36H60V6H84V24ZM66 18H78V12H66V18Z" fill="var(--icon-base)" />
-        <path d="M108 36H96V18H108V36Z" fill="var(--icon-weak-base)" />
-        <path d="M108 12H96V36H90V6H108V12ZM114 36H108V12H114V36Z" fill="var(--icon-base)" />
-        <path d="M144 30H126V18H144V30Z" fill="var(--icon-weak-base)" />
-        <path d="M144 12H126V30H144V36H120V6H144V12Z" fill="var(--icon-strong-base)" />
-        <path d="M168 30H156V18H168V30Z" fill="var(--icon-weak-base)" />
-        <path d="M168 12H156V30H168V12ZM174 36H150V6H174V36Z" fill="var(--icon-strong-base)" />
-        <path d="M198 30H186V18H198V30Z" fill="var(--icon-weak-base)" />
-        <path d="M198 12H186V30H198V12ZM204 36H180V6H198V0H204V36Z" fill="var(--icon-strong-base)" />
-        <path d="M234 24V30H216V24H234Z" fill="var(--icon-weak-base)" />
-        <path d="M216 12V18H228V12H216ZM234 24H216V30H234V36H210V6H234V24Z" fill="var(--icon-strong-base)" />
-      </g>
+      <For each={LETTERS}>
+        {(letter) => (
+          <g data-letter={letter.letter}>
+            <path d={letter.weak} fill="var(--icon-weak-base)" />
+            <path d={letter.stem} fill={letter.fill} />
+          </g>
+        )}
+      </For>
     </svg>
   )
 }

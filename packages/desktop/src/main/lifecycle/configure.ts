@@ -8,6 +8,9 @@ import { debugBuild, memoryLogInterval } from "@opencode/gui-plugins/debug/optio
 import { APP_ID, APP_NAME, APP_USER_MODEL_ID, CHANNEL } from "../constants"
 import { debuggingSwitches } from "../diagnostics/options"
 import { applySmoothScrolling } from "../native/smooth-scrolling"
+import { XDG_ROOT_ENV } from "./xdg-roots"
+
+export { XDG_ROOT_ENV }
 
 const testOnboarding = process.env.OPENCODE_TEST_ONBOARDING === "1"
 
@@ -16,8 +19,6 @@ const jsCallStackFeature = "DocumentPolicyIncludeJSCallStacksInCrashReports"
 // Marks the sidecar's XDG roots as LarpCode-owned. The shell environment merge
 // normally drops XDG_STATE_HOME so the app follows the user's shell, but LarpCode
 // keeps its data, config, cache and service registration away from OpenCode's.
-export const XDG_ROOT_ENV = "LARPCODE_DESKTOP_XDG_ROOT"
-
 export function applyXdgRoots(root: string) {
   process.env[XDG_ROOT_ENV] = root
   process.env.XDG_DATA_HOME = path.join(root, "data")
@@ -112,6 +113,8 @@ function createTestRoot() {
 
   if (testOnboarding) process.env.OPENCODE_DB = ":memory:"
 
+  // Test roots are also LarpCode-owned: keep them through the shell environment merge.
+  process.env[XDG_ROOT_ENV] = root
   process.env.XDG_DATA_HOME = path.join(root, "data")
   process.env.XDG_CONFIG_HOME = path.join(root, "config")
   process.env.XDG_CACHE_HOME = path.join(root, "cache")
