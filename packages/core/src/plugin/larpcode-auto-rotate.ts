@@ -279,8 +279,7 @@ function defaultAutoCompactMinTokens(): number {
   if (raw === "0") return 0
   const parsed = Number(raw)
   if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed)
-  // Non-numeric values mean "compact regardless of token count", matching
-  // opencode-infinite's OPENCODE_INFINITE_COMPACT_TOKENS.
+  // Non-numeric values mean "compact regardless of token count".
   return AUTO_COMPACT_MIN_TOKENS
 }
 
@@ -2561,10 +2560,9 @@ function assistantHasOutput(raw: Record<string, unknown>, message: Record<string
 }
 
 /**
- * Find the oldest trailing auto-resume/free-limit row to revert. Mirrors
- * opencode-infinite's `find_trailing_free_limit_error_id`: a failed assistant or
- * idle row carrying a free-limit error is reverted together with any trailing
- * visible "continue" messages that followed it.
+ * Find the oldest trailing auto-resume/free-limit row to revert. A failed
+ * assistant or idle row carrying a free-limit error is reverted together with
+ * any trailing visible "continue" messages that followed it.
  */
 export function findTrailingFreeLimitErrorId(messages: ReadonlyArray<unknown>): string | null {
   let earliest: string | null = null
@@ -2624,10 +2622,9 @@ export function findTrailingFreeLimitErrorId(messages: ReadonlyArray<unknown>): 
 }
 
 /**
- * Exact port of opencode-infinite's `find_trailing_barren_resume_id`: find the
- * oldest trailing auto-resume row followed only by failed/barren turns and no
- * assistant output. Reverting from that marker removes the synthetic/legacy
- * "continue" rows that made a chat look full of retries.
+ * Find the oldest trailing auto-resume row followed only by failed/barren turns
+ * and no assistant output. Reverting from that marker removes the
+ * synthetic/legacy "continue" rows that made a chat look full of retries.
  */
 export function findTrailingBarrenResumeId(messages: ReadonlyArray<unknown>): string | null {
   let earliest: string | null = null
@@ -2753,10 +2750,10 @@ const CLEAN_FAILED: CleanTrailingRetriesResult = {
 }
 
 /**
- * Clean trailing barren retry/free-limit rows before resuming a chat. Mirrors
- * opencode-infinite's `clean_trailing_retries`: when the tail is a chain of
- * failed turns and old "continue" rows (visible legacy prompts or synthetic
- * auto-resumes), revert from the oldest such marker so the chat stays clean.
+ * Clean trailing barren retry/free-limit rows before resuming a chat. When
+ * the tail is a chain of failed turns and old "continue" rows (visible legacy
+ * prompts or synthetic auto-resumes), revert from the oldest such marker so the
+ * chat stays clean.
  */
 async function cleanTrailingRetries(
   ctx: ProbeContext,

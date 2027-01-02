@@ -1,6 +1,6 @@
 // Per-session identity streak tracking for same-IP free-pool lock recovery.
 //
-// Adapted from opencode-infinite's egress-identity heuristic: a session that
+// Egress-identity heuristic: a session that
 // hits another metered limit after only one clean 2xx following an identity
 // refresh is in a "one-shot lock" pattern (each fresh identity serves exactly
 // one request before the gateway refuses again). While that pattern holds,

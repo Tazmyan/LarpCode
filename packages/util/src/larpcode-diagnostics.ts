@@ -43,7 +43,7 @@ export type EgressDiagnosticsExtra = {
 }
 
 /**
- * Diagnostics requested for the opencode-infinite parity report:
+ * Diagnostics requested for the parity report:
  * - `autoRoute`: automatic limit recovery/rotation is enabled.
  * - `sessionIdentityRewrite`: verified-egress-epoch request identity rewrite.
  * - `cliFound` / `cliId` / `cliPath`: the helper required by the configured
