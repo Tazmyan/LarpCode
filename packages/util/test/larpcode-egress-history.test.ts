@@ -10,6 +10,7 @@ import {
   historyPath,
   ipUsage,
   isBurnedIp,
+  noteIpTokens,
   noteIpUsage,
   recordRotation,
   resetEgressHistory,
@@ -171,6 +172,44 @@ describe("persisted egress history", () => {
     expect(ipUsage(now + 300)).toEqual([
       { ip: "203.0.113.5", requests: 3, tokens: 150, firstAt: now, lastAt: now + 200 },
     ])
+  })
+
+  test("records per-exit success/limit counts and recovery timing without changing legacy rows", () => {
+    isolate()
+    const now = 1_700_000_000_000
+    noteIpUsage("203.0.113.5", { outcome: "limit" }, now)
+    expect(ipUsage(now)[0]).toMatchObject({ ip: "203.0.113.5", requests: 1, limits: 1, lastLimitAt: now })
+    expect(ipUsage(now)[0]?.successes).toBeUndefined()
+    noteIpUsage("203.0.113.5", { outcome: "success" }, now + 2_500)
+    expect(ipUsage(now + 3_000)[0]).toEqual({
+      ip: "203.0.113.5",
+      requests: 2,
+      tokens: 0,
+      firstAt: now,
+      lastAt: now + 2_500,
+      successes: 1,
+      limits: 1,
+      lastSuccessAt: now + 2_500,
+      lastLimitAt: now,
+      recoveredAt: now + 2_500,
+      recoveryMs: 2_500,
+    })
+    // Repeated clean answers keep the recorded recovery but increment successes.
+    noteIpUsage("203.0.113.5", { outcome: "success" }, now + 4_000)
+    expect(ipUsage(now + 5_000)[0]).toMatchObject({
+      successes: 2,
+      limits: 1,
+      recoveryMs: 2_500,
+      lastSuccessAt: now + 4_000,
+    })
+    // Streaming token deltas do not count as another request.
+    noteIpTokens("203.0.113.5", 1_200, now + 5_000)
+    expect(ipUsage(now + 6_000)[0]).toMatchObject({ requests: 3, tokens: 1_200, lastAt: now + 5_000 })
+    noteIpTokens("203.0.113.6", 300, now + 6_000)
+    expect(ipUsage(now + 7_000).find((entry) => entry.ip === "203.0.113.6")).toMatchObject({
+      requests: 0,
+      tokens: 300,
+    })
   })
 
   test("resetEgressHistory clears rotations, burned IPs, and usage", () => {

@@ -72,7 +72,7 @@ jobs:
             baseline: ""
             output: dist/desktop/*
           - label: darwin-arm64
-            runner: macos-15
+            runner: macos-26
             target: darwin-arm64
             baseline: ""
             output: dist/desktop/*

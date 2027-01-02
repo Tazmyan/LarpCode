@@ -2619,6 +2619,58 @@ describe("OpencodePlugin", () => {
     ),
   )
 
+  it.effect("raises free-model context limits unless the kill switch is set", () =>
+    withEnv({ OPENCODE_API_KEY: undefined }, () =>
+      Effect.gen(function* () {
+        const catalog = yield* Provider.Service
+        const models = yield* Model.Service
+        yield* catalog.transform((catalog) => {
+          catalog.update(Provider.ID.opencode, () => {})
+          for (const id of ["deepseek-v4.1-flash-free", "nemotron-3.5-lightning-free", "big-pickle"]) {
+            catalog.models.update(Provider.ID.opencode, Model.ID.make(id), (draft) => {
+              draft.cost = cost(0)
+              draft.limit = { context: 200_000, input: 160_000, output: 32_000 }
+            })
+          }
+        })
+        yield* addPlugin()
+        expect(required(yield* models.get(Provider.ID.opencode, Model.ID.make("deepseek-v4.1-flash-free"))).limit).toMatchObject({
+          context: 262_144,
+          input: 160_000,
+        })
+        expect(required(yield* models.get(Provider.ID.opencode, Model.ID.make("nemotron-3.5-lightning-free"))).limit).toMatchObject({
+          context: 490_000,
+          input: 160_000,
+        })
+        expect(required(yield* models.get(Provider.ID.opencode, Model.ID.make("big-pickle"))).limit).toMatchObject({
+          context: 305_000,
+          input: 305_000,
+        })
+      }),
+    ),
+  )
+
+  it.effect("can disable free-model context overrides", () =>
+    withEnv({ OPENCODE_API_KEY: undefined, LARPCODE_FREE_CONTEXT_OVERRIDES: "0" }, () =>
+      Effect.gen(function* () {
+        const catalog = yield* Provider.Service
+        const models = yield* Model.Service
+        yield* catalog.transform((catalog) => {
+          catalog.update(Provider.ID.opencode, () => {})
+          catalog.models.update(Provider.ID.opencode, Model.ID.make("deepseek-v4.1-flash-free"), (draft) => {
+            draft.cost = cost(0)
+            draft.limit = { context: 200_000, input: 160_000, output: 32_000 }
+          })
+        })
+        yield* addPlugin()
+        expect(required(yield* models.get(Provider.ID.opencode, Model.ID.make("deepseek-v4.1-flash-free"))).limit).toMatchObject({
+          context: 200_000,
+          input: 160_000,
+        })
+      }),
+    ),
+  )
+
   it.effect("treats output-only cost as free without credentials", () =>
     withEnv({ OPENCODE_API_KEY: undefined }, () =>
       Effect.gen(function* () {

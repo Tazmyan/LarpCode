@@ -184,6 +184,13 @@ export function statusView(snapshot: Snapshot): {
       return { key: "settings.network.status.hybridFailed", tone: "danger" }
     return { key: "settings.network.status.hybridStarting", tone: "warning" }
   }
+  if (snapshot.mode === "proxy") {
+    if (snapshot.phase === "ready") return { key: "settings.network.status.proxyReady", params: { ip }, tone: "accent" }
+    if (snapshot.phase === "active") return { key: "settings.network.status.proxyActive", params: { ip }, tone: "accent" }
+    if (snapshot.phase === "failed" || snapshot.phase === "off")
+      return { key: "settings.network.status.proxyFailed", tone: "danger" }
+    return { key: "settings.network.status.proxyStarting", tone: "warning" }
+  }
   if (snapshot.phase === "ready") return { key: "settings.network.status.torReady", params: { ip }, tone: "accent" }
   if (snapshot.phase === "active") return { key: "settings.network.status.torActive", params: { ip }, tone: "accent" }
   if (snapshot.phase === "failed" || snapshot.phase === "off")
@@ -242,7 +249,9 @@ export function routeNameView(route: string | undefined): string {
       ? "settings.network.route.tor"
       : route === "hybrid"
         ? "settings.network.route.hybrid"
-        : "settings.network.route.direct"
+        : route === "proxy"
+          ? "settings.network.route.proxy"
+          : "settings.network.route.direct"
 }
 
 /** A readiness item's fix hint maps to the action button that resolves it. */

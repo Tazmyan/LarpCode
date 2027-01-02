@@ -77,6 +77,9 @@ describe("LarpCode settings", () => {
       torBridges: [],
       warpUpstreamProxy: "",
       warpEndpoints: [],
+      rotateUrl: "",
+      customProxies: [],
+      chainProxiesViaWarp: true,
       streamFirstByteTimeoutMs: 90_000,
       streamIdleTimeoutMs: 120_000,
       toolWaitTimeoutMs: 600_000,
@@ -255,6 +258,9 @@ describe("LarpCode settings", () => {
       torBridges: [],
       warpUpstreamProxy: "",
       warpEndpoints: [],
+      rotateUrl: "",
+      customProxies: [],
+      chainProxiesViaWarp: true,
       streamFirstByteTimeoutMs: 90_000,
       streamIdleTimeoutMs: 120_000,
       toolWaitTimeoutMs: 600_000,
@@ -297,10 +303,35 @@ describe("LarpCode settings", () => {
       torBridges: [],
       warpUpstreamProxy: "",
       warpEndpoints: [],
+      rotateUrl: "",
+      customProxies: [],
+      chainProxiesViaWarp: true,
       streamFirstByteTimeoutMs: 90_000,
       streamIdleTimeoutMs: 120_000,
       toolWaitTimeoutMs: 600_000,
       goFallback: true,
+    })
+  })
+
+  test("normalizes and validates custom proxies and rotateUrl", () => {
+    expect(settings.normalizeCustomProxies("host:8080, socks5://user:pass@example.com:1080;http://127.0.0.1:9000")).toEqual({
+      proxies: ["http://host:8080/", "socks5://user:pass@example.com:1080", "http://127.0.0.1:9000/"],
+      errors: [],
+    })
+    expect(settings.normalizeCustomProxies("ftp://example.com:21").errors[0]).toContain("unsupported proxy scheme")
+    expect(() => settings.set({ rotateUrl: "not a url" })).toThrow("rotateUrl")
+    expect(() => settings.set({ customProxies: ["ftp://example.com:21"] })).toThrow("invalid customProxies")
+    expect(
+      settings.set({
+        rotateUrl: "https://router.local/rotate",
+        customProxies: ["proxy.local:3128", "socks5://127.0.0.1:1080"],
+        chainProxiesViaWarp: false,
+      }),
+    ).toMatchObject({
+      egress: "direct",
+      rotateUrl: "https://router.local/rotate",
+      customProxies: ["http://proxy.local:3128/", "socks5://127.0.0.1:1080"],
+      chainProxiesViaWarp: false,
     })
   })
 
@@ -322,7 +353,7 @@ describe("LarpCode settings", () => {
   })
 
   test("rejects invalid writes and persists valid values with the cap floored", () => {
-    expect(() => settings.set({ egress: "bogus" as "warp" })).toThrow("egress must be direct, warp, tor, or hybrid")
+    expect(() => settings.set({ egress: "bogus" as "warp" })).toThrow("egress must be direct, warp, tor, hybrid, or proxy")
     expect(() => settings.set({ autoRotateMaxPerHour: 0 })).toThrow("at least 1")
     expect(() => settings.set({ autoRotateMaxPerHour: Number.NaN })).toThrow("at least 1")
     expect(() => settings.set({ autoRotateMaxPerHour: Number.POSITIVE_INFINITY })).toThrow("at least 1")

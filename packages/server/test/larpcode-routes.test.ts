@@ -1030,4 +1030,86 @@ describe("LarpCode server routes", () => {
       }
     }),
   )
+
+  it.live("validates custom proxy settings and serves tokens, dashboard, and export routes", () =>
+    Effect.gen(function* () {
+      const routes = yield* boot()
+
+      const saved = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", {
+          customProxies: ["proxy.local:3128", "socks5://127.0.0.1:1080"],
+          rotateUrl: "https://router.local/rotate",
+          chainProxiesViaWarp: false,
+        }),
+      )
+      expect(saved.status).toBe(200)
+      expect(saved.json.ok).toBe(true)
+      expect(saved.json.settings).toMatchObject({
+        customProxies: ["http://proxy.local:3128/", "socks5://127.0.0.1:1080"],
+        rotateUrl: "https://router.local/rotate",
+        chainProxiesViaWarp: false,
+      })
+
+      const badUrl = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { rotateUrl: "not a url" }),
+      )
+      expect(badUrl.status).toBe(400)
+      expect(badUrl.json.ok).toBe(false)
+
+      const badProxy = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { customProxies: ["ftp://example.com:21"] }),
+      )
+      expect(badProxy.status).toBe(400)
+      expect(badProxy.json.error).toContain("invalid customProxies")
+
+      const tokens = yield* Effect.promise(() => call(routes, "GET", "/_larpcode/egress/tokens"))
+      expect(tokens.status).toBe(200)
+      expect(tokens.json).toMatchObject({
+        ok: true,
+        ip: "",
+        ipCount: 0,
+        openLimitEvents: 0,
+        latestRecoveryMs: null,
+        avgRecoveryMs: null,
+        perExit: [],
+        limitEvents: [],
+      })
+      expect(tokens.json.allTime.total).toBe(0)
+      expect(tokens.json.ipTokens.total).toBe(0)
+
+      const recorded = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/egress/tokens/record", {
+          sessionID: "ses_test",
+          tokens: { input: 10, output: 5 },
+        }),
+      )
+      expect(recorded.status).toBe(200)
+      expect(recorded.json).toEqual({ ok: true, applied: 0 })
+
+      const badRecord = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/egress/tokens/record", { sessionID: "", tokens: { input: 1 } }),
+      )
+      expect(badRecord.status).toBe(400)
+      expect(badRecord.json.ok).toBe(false)
+
+      const dashboard = yield* Effect.promise(() => call(routes, "GET", "/_larpcode/egress/dashboard"))
+      expect(dashboard.status).toBe(200)
+      expect(dashboard.json).toMatchObject({ ok: true, perExit: [], openLimitEvents: 0 })
+      expect(dashboard.json.usage).toBeDefined()
+
+      const exported = yield* Effect.promise(() => call(routes, "GET", "/_larpcode/egress/export"))
+      expect(exported.status).toBe(200)
+      expect(exported.json).toMatchObject({
+        ok: true,
+        tokens: { ip: "", ipCount: 0, allTime: { total: 0 }, ipTokens: { total: 0 } },
+        history: [],
+        limitEvents: [],
+        perExit: [],
+      })
+      expect(exported.json.exportedAt).toBeNumber()
+      expect(exported.json.usage).toBeDefined()
+
+      yield* Effect.promise(() => call(routes, "POST", "/_larpcode/settings", { egress: "direct" }))
+    }),
+  )
 })

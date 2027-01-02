@@ -96,6 +96,27 @@ describe("settings search index", () => {
     expect(items.some((item) => item.view.target === "settings-project-startup")).toBe(false)
   })
 
+  test("indexes Network, Auto JB, Backup, and the usage dashboard settings", () => {
+    const items = index()
+    expect(rankSettings("network", items)[0]?.view).toMatchObject({ tab: "network" })
+    expect(rankSettings("proxy list", items)[0]?.view).toMatchObject({
+      tab: "network",
+      target: "settings-network-proxy-list-input",
+    })
+    expect(rankSettings("usage dashboard", items)[0]?.view).toMatchObject({
+      tab: "network",
+      target: "settings-network-usage-refresh",
+    })
+    expect(rankSettings("auto jb", items)[0]?.view).toMatchObject({
+      tab: "general",
+      target: "settings-auto-jb-toggle",
+    })
+    expect(rankSettings("backup restore", items)[0]?.view).toMatchObject({
+      tab: "general",
+      target: "settings-backup-export",
+    })
+  })
+
   test("retains project avatars and excludes color when a custom icon owns its appearance", () => {
     const withIcon = { ...project, icon: { color: "orange", override: "data:image/png;base64,example" } }
     const items = index({ servers: [{ ...servers[0], projects: [withIcon] }] })
@@ -107,6 +128,7 @@ describe("settings search index", () => {
 describe("settings search ranking", () => {
   test("prioritizes top-level pages and omits generic project-setting copies", () => {
     expect(rankSettings("work", index({ servers: [servers[0]] })).map((item) => item.title)).toEqual([
+      "Network",
       "Worktrees",
       "Default environment",
     ])

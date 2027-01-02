@@ -15,8 +15,10 @@ import {
   larpcodeDataDir,
   markIpBurned,
   publicEgressState,
+  rawFetch,
   recordRotationHistory,
   setEgressSnapshot,
+  sleep,
   subscribeEgress,
   updateEgressSnapshot,
   writeDiag,
@@ -33,9 +35,16 @@ import {
   burnedIps,
   clearBurnedIps,
   ipUsage,
+  isBurnedIp,
   recordRotation,
   rotationHistory,
 } from "@opencode/util/larpcode-egress-history"
+import {
+  parseProxyUrl,
+  proxyLabel,
+  startProxyBridge,
+  type ProxyBridge,
+} from "@opencode/util/larpcode-proxy"
 import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity"
 import { bumpEgressIdentityGeneration } from "@opencode/util/larpcode-identity-epoch"
 import { rotateFingerprint } from "@opencode/util/larpcode-fingerprint"
@@ -143,6 +152,18 @@ let started = false
 let activeWarp: WarpTunnel | undefined
 let activeWarpProtocol: WarpProtocol | undefined
 let activeTor: TorTunnel | undefined
+type ActiveProxy = {
+  readonly bridge: ProxyBridge
+  readonly upstream: string
+  readonly label: string
+  exitIp?: string
+}
+let activeProxy: ActiveProxy | undefined
+const proxyExitIps = new Map<string, string>()
+let proxyBridgeSequence = 0
+const PROXY_PROBE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+const PROXY_PROBE_LIMIT = 60
+const PROXY_PROBE_TIMEOUT_MS = 15_000
 let queue: Promise<unknown> = Promise.resolve()
 type OperationToken = {
   readonly preempt: number
@@ -616,7 +637,15 @@ function cancelledOperation(mode: EgressMode): EgressOperationResult {
 }
 
 function badge(mode: EgressMode): string {
-  return mode === "warp" ? "WARP" : mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid" : "Direct"
+  return mode === "warp"
+    ? "WARP"
+    : mode === "tor"
+      ? "Tor"
+      : mode === "hybrid"
+        ? "Hybrid"
+        : mode === "proxy"
+          ? "Custom proxy"
+          : "Direct"
 }
 
 /** Snapshot fields that must survive mode switches, stops, and failures. */
@@ -717,7 +746,7 @@ export function readinessEgress(): EgressReadiness {
       ok: true,
       label: "Mode selected",
       detail: mode === "direct" ? "Direct — no tunnel" : badge(mode),
-      ...(mode === "direct" ? { hint: "Select WARP, Tor, or Hybrid to route traffic through a tunnel." } : {}),
+      ...(mode === "direct" ? { hint: "Select WARP, Tor, Hybrid, or a custom proxy to route traffic." } : {}),
     },
   ]
   if (mode !== "direct") {
@@ -751,7 +780,9 @@ export function readinessEgress(): EgressReadiness {
                 ? " · WARP on"
                 : mode === "hybrid"
                   ? " · Hybrid (WARP + Tor)"
-                  : " · Tor circuit"
+                  : mode === "proxy"
+                    ? " · Custom proxy"
+                    : " · Tor circuit"
             }`
           : "No verified exit IP yet",
         ...(!verified ? { hint: "Run a connection test.", fix: "test" as const } : {}),
@@ -918,6 +949,15 @@ async function stopActive(options: { keepTor?: boolean } = {}): Promise<void> {
   activeWarp = undefined
   activeWarpProtocol = undefined
   if (!options.keepTor) activeTor = undefined
+  const proxy = activeProxy
+  activeProxy = undefined
+  if (proxy) {
+    try {
+      await proxy.bridge.close()
+    } catch {
+      /* bridge close is best effort */
+    }
+  }
   const errors: string[] = []
   try {
     await operations.stopWarp(owner)
@@ -957,6 +997,127 @@ function failedOperation(
   writeDiag(`[egress] ${mode} ${step} failed: ${error}`)
   if (mode === "warp" || mode === "hybrid") scheduleWarpRecovery(step)
   return { ok: false, state: getEgressState(), error: `${step}: ${error}` }
+}
+
+function shuffleProxies<T>(items: readonly T[]): T[] {
+  const copy = [...items]
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1))
+    const tmp = copy[i]!
+    copy[i] = copy[j]!
+    copy[j] = tmp
+  }
+  return copy
+}
+
+async function probeProxyBridge(httpUrl: string, timeoutMs = PROXY_PROBE_TIMEOUT_MS): Promise<{ ok: true; ip?: string } | { ok: false; error: string }> {
+  const snapshot: EgressSnapshot = { mode: "proxy", phase: "ready", proxy: { httpUrl } }
+  try {
+    const response = await routeFetch(
+      PROXY_PROBE_URL,
+      { method: "GET", signal: AbortSignal.timeout(timeoutMs) },
+      { snapshot },
+    )
+    if (!response.ok) return { ok: false, error: `HTTP ${response.status}` }
+    const text = await response.text()
+    const ip = /^ip=(.+)$/m.exec(text)?.[1]?.trim()
+    return { ok: true, ...(ip ? { ip } : {}) }
+  } catch (error) {
+    return { ok: false, error: errorMessage(error) }
+  }
+}
+
+async function startProxyCandidate(options: {
+  readonly upstream: string
+  readonly chainVia?: string
+}): Promise<{ bridge: ProxyBridge; exitIp?: string }> {
+  proxyBridgeSequence += 1
+  const owner = `${egressOwner()}:proxy:${proxyBridgeSequence}`
+  const bridge = await startProxyBridge({
+    owner,
+    upstream: options.upstream,
+    ...(options.chainVia ? { chainVia: options.chainVia } : {}),
+  })
+  const probe = await probeProxyBridge(bridge.url)
+  if (!probe.ok) {
+    await bridge.close().catch(() => undefined)
+    throw new Error(probe.error)
+  }
+  return { bridge, ...(probe.ip ? { exitIp: probe.ip } : {}) }
+}
+
+async function selectProxy(options: {
+  readonly currentIp?: string
+  readonly skipSameIp?: boolean
+  readonly steps?: string[]
+} = {}): Promise<{ proxy: ActiveProxy; endIp?: string } | undefined> {
+  const settings = LarpcodeSettings.resolved()
+  const candidates = settings.customProxies
+  if (candidates.length === 0) return undefined
+  let chainVia: string | undefined
+  if (settings.chainProxiesViaWarp) {
+    chainVia = activeWarp?.httpUrl
+    if (!chainVia) throw new Error("WARP is not running for proxy chaining")
+  }
+  const currentIdentity = canonicalEgressIdentity(options.currentIp ?? "")
+  let attempts = 0
+  for (const upstream of shuffleProxies(candidates)) {
+    if (attempts >= PROXY_PROBE_LIMIT) break
+    attempts += 1
+    const parsed = parseProxyUrl(upstream)
+    if (!parsed) continue
+    const knownIp = proxyExitIps.get(upstream)
+    if (knownIp && isBurnedIp(knownIp)) {
+      options.steps?.push(`skip burned proxy=${proxyLabel(upstream)}`)
+      continue
+    }
+    try {
+      const started = await startProxyCandidate({ upstream, ...(chainVia ? { chainVia } : {}) })
+      const exitIp = started.exitIp
+      if (exitIp && isBurnedIp(exitIp)) {
+        options.steps?.push(`skip burned ip=${exitIp} proxy=${proxyLabel(upstream)}`)
+        await started.bridge.close().catch(() => undefined)
+        continue
+      }
+      if (
+        options.skipSameIp &&
+        exitIp &&
+        currentIdentity &&
+        (canonicalEgressIdentity(exitIp) || exitIp) === currentIdentity
+      ) {
+        options.steps?.push(`skip same ip=${exitIp} proxy=${proxyLabel(upstream)}`)
+        await started.bridge.close().catch(() => undefined)
+        continue
+      }
+      if (exitIp) proxyExitIps.set(upstream, exitIp)
+      options.steps?.push(`proxy=${proxyLabel(upstream)} ip=${exitIp ?? "unverified"}`)
+      return {
+        proxy: { bridge: started.bridge, upstream, label: proxyLabel(upstream), ...(exitIp ? { exitIp } : {}) },
+        ...(exitIp ? { endIp: exitIp } : {}),
+      }
+    } catch (error) {
+      options.steps?.push(`proxy failed=${proxyLabel(upstream)} error=${errorMessage(error)}`)
+    }
+  }
+  return undefined
+}
+
+async function runRotateUrlHook(settings: { readonly rotateUrl: string }): Promise<void> {
+  const value = settings.rotateUrl.trim()
+  if (!value) return
+  let response: Response
+  try {
+    response = await rawFetch()(value, {
+      method: "GET",
+      proxy: false,
+      signal: AbortSignal.timeout(15_000),
+    } as RequestInit)
+  } catch {
+    throw new Error("The change-IP URL did not answer.")
+  }
+  if (!response.ok) throw new Error("The change-IP URL did not answer.")
+  // Give the user's router/VPN provider a moment to apply the new address.
+  await sleep(2_000)
 }
 
 async function applyModeLocked(
@@ -1145,6 +1306,117 @@ async function applyModeLocked(
     })
     if (!activeWarp && activeTor) scheduleWarpRecovery(options.preserveRecovery ? "recovery" : "startup")
     return { ok: true, state: getEgressState() }
+  }
+
+  if (mode === "proxy") {
+    const settings = LarpcodeSettings.resolved()
+    if (settings.customProxies.length === 0) {
+      return failedOperation(
+        "proxy",
+        "config",
+        "No custom proxies are configured. Add at least one http(s) or socks5 proxy URL in Network settings.",
+        carried,
+      )
+    }
+    const protocol = settings.warpProtocol
+    setEgressSnapshot({
+      mode: "proxy",
+      phase: "starting",
+      step: "Starting custom proxy",
+      error: undefined,
+      installing: undefined,
+      ...carried,
+    })
+    const cleanupChain = async () => {
+      if (!settings.chainProxiesViaWarp) return
+      const stop = protocol === "masque" ? operations.stopMasque : operations.stopWarp
+      activeWarp = undefined
+      activeWarpProtocol = undefined
+      try {
+        await stop(egressOwner())
+      } catch {
+        /* best effort */
+      }
+    }
+    if (settings.chainProxiesViaWarp) {
+      const setupWarpFn = protocol === "masque" ? operations.setupMasque : operations.setupWarp
+      try {
+        const warpRes = await setupWarpFn({
+          owner: egressOwner(),
+          log: (line) => writeDiag(line),
+          onInstalling: (info) => {
+            if (isCancelled(token)) return
+            updateEgressSnapshot((current) => ({
+              ...current,
+              installing: info,
+              step: info ? `Installing ${info.name} ${info.version}` : current.step,
+            }))
+          },
+          cancelled: () => isCancelled(token),
+          maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
+        })
+        if (isCancelled(token) || (!warpRes.ok && warpRes.step === "cancelled")) {
+          await cleanupChain()
+          return cancelledOperation("proxy")
+        }
+        if (!warpRes.ok) {
+          const error = `WARP (required for proxy chaining): ${withMasqueHint(protocol, warpRes.step, warpRes.error)}`
+          await cleanupChain()
+          return failedOperation("proxy", warpRes.step ?? "startup", error, carried)
+        }
+        activeWarp = warpRes.tunnel
+        activeWarpProtocol = protocol
+      } catch (error) {
+        if (isCancelled(token)) {
+          await cleanupChain()
+          return cancelledOperation("proxy")
+        }
+        await cleanupChain()
+        return failedOperation("proxy", "startup", `WARP (required for proxy chaining): ${errorMessage(error)}`, carried)
+      }
+    }
+    if (isCancelled(token)) {
+      await cleanupChain()
+      return cancelledOperation("proxy")
+    }
+    try {
+      const selected = await selectProxy()
+      if (isCancelled(token)) {
+        if (selected) await selected.proxy.bridge.close().catch(() => undefined)
+        await cleanupChain()
+        return cancelledOperation("proxy")
+      }
+      if (!selected) {
+        await cleanupChain()
+        return failedOperation(
+          "proxy",
+          "startup",
+          "No configured custom proxy answered the readiness probe.",
+          carried,
+        )
+      }
+      activeProxy = selected.proxy
+      setEgressSnapshot({
+        mode: "proxy",
+        phase: "ready",
+        proxy: {
+          httpUrl: selected.proxy.bridge.url,
+          ...(selected.proxy.exitIp ? { exitIp: selected.proxy.exitIp } : {}),
+          label: selected.proxy.label,
+        },
+        exitIp: selected.proxy.exitIp,
+        verifiedAt: Date.now(),
+        step: undefined,
+        error: undefined,
+        retryable: undefined,
+        installing: undefined,
+        ...carried,
+      })
+      return { ok: true, state: getEgressState() }
+    } catch (error) {
+      await cleanupChain()
+      return failedOperation("proxy", "startup", errorMessage(error), carried)
+    }
   }
 
   setEgressSnapshot({
@@ -1763,7 +2035,14 @@ export async function startEgressService(): Promise<PublicEgressState> {
   setEgressSnapshot({
     mode,
     phase: "starting",
-    step: mode === "warp" ? "Starting WARP" : mode === "hybrid" ? "Starting Hybrid (WARP + Tor)" : "Starting Tor",
+    step:
+      mode === "warp"
+        ? "Starting WARP"
+        : mode === "hybrid"
+          ? "Starting Hybrid (WARP + Tor)"
+          : mode === "proxy"
+            ? "Starting custom proxy"
+            : "Starting Tor",
     error: `Waiting for ${badge(mode)} to become ready`,
   })
   void enqueue(
@@ -2032,6 +2311,44 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
           }
           return { ok: true, state: publicEgressState(updated), ...(probe ? { probe } : {}) }
         }
+        if (current.mode === "proxy") {
+          const httpUrl = activeProxy?.bridge.url ?? current.proxy?.httpUrl
+          if (!httpUrl) {
+            return { ok: false, state: getEgressState(), error: "Custom proxy is not running." }
+          }
+          const trace = await probeProxyBridge(httpUrl, 10_000)
+          if (isCancelled(token)) return cancelledOperation("proxy")
+          if (!trace.ok) {
+            setEgressSnapshot({
+              mode: "proxy",
+              phase: "failed",
+              step: "test",
+              error: trace.error,
+              retryable: true,
+              ...historyFields(current),
+            })
+            return { ok: false, state: getEgressState(), error: trace.error }
+          }
+          const now = Date.now()
+          if (activeProxy && trace.ip) activeProxy = { ...activeProxy, exitIp: trace.ip }
+          const updated = updateEgressSnapshot({
+            ...current,
+            phase: current.phase === "active" ? "active" : "ready",
+            step: undefined,
+            error: undefined,
+            ...(trace.ip ? { exitIp: trace.ip } : {}),
+            verifiedAt: now,
+            proxy: current.proxy
+              ? { ...current.proxy, ...(trace.ip ? { exitIp: trace.ip } : {}) }
+              : current.proxy,
+          })
+          const probe = target ? await probeTarget(target) : undefined
+          if (isCancelled(token)) return cancelledOperation("proxy")
+          if (probe && !probe.ok) {
+            return { ok: false, state: publicEgressState(updated), error: probe.error, probe }
+          }
+          return { ok: true, state: publicEgressState(updated), ...(probe ? { probe } : {}) }
+        }
         if (current.mode === "warp") {
           const httpUrl = activeWarp?.httpUrl ?? current.warp?.httpUrl
           if (!httpUrl) {
@@ -2247,6 +2564,7 @@ export function refreshIdentityForLimit(now = Date.now()): {
   const snapshot = getEgressSnapshot()
   const ip = snapshot.exitIp
   const generation = bumpEgressIdentityGeneration(ip, now)
+  if (generation > 0) updateEgressSnapshot({ identityGeneration: generation }, false)
   let fingerprintRotated = false
   if (LarpcodeSettings.resolved().fingerprintRotation) {
     const result = rotateFingerprint()
@@ -2352,14 +2670,33 @@ export async function rotateEgress(
           steps,
         )
       }
+      if (mode === "proxy" && !live) {
+        return rotationFailure(
+          "proxy",
+          "not-running",
+          "Custom proxy is not running. Start the custom proxy before rotating its identity.",
+          current,
+          steps,
+        )
+      }
       if (mode === "warp" || mode === "hybrid") clearWarpRecovery(true)
       let skipFreshRegistration = false
+      let fallbackToTor = false
       let recoveryBypassKey: string | undefined
       let recoveryBypassBackoff = 0
       if (mode === "warp" || mode === "hybrid") {
         const warpDir = warpStateDir(egressOwner())
         const backoff = registrationBackoffRemaining(warpDir)
-        if (backoff > 0) {
+        if (backoff > 0 && mode === "hybrid" && activeTor) {
+          // WARP registration is cooling down in hybrid mode: rotate the healthy
+          // Tor fallback instead of failing or waiting, and never consume the
+          // recovery bypass. The live WARP tunnel (if any) stays untouched.
+          fallbackToTor = true
+          steps.push(`registration_backoff fallback=tor remaining=${Math.ceil(backoff / 1000)}s`)
+          writeDiag(
+            `[egress] hybrid registration-backoff fallback=tor protocol=${warpProtocol} remaining_ms=${backoff}`,
+          )
+        } else if (backoff > 0) {
           const record = readRegistrationBackoff(warpDir)
           const bypassKey = `${record?.at ?? 0}:${record?.until ?? Date.now() + backoff}`
           const canBypass =
@@ -2439,6 +2776,32 @@ export async function rotateEgress(
         steps.push(`cap used=${reservation.used}/${reservation.limit}`)
       }
     if (isCancelled(token)) return skipped(steps)
+    if (settings.rotateUrl.trim()) {
+      try {
+        await runRotateUrlHook(settings)
+        steps.push(`rotate_url answered`)
+      } catch (error) {
+        const message = errorMessage(error)
+        const at = Date.now()
+        logRotation({
+          at,
+          mode,
+          status: "failed",
+          ipBefore: current.exitIp ?? null,
+          ipAfter: null,
+          step: "rotate-url",
+          error: message,
+        })
+        return rotationFailure(
+          mode,
+          "rotate-url",
+          message,
+          current,
+          [...steps, "rotate_url failed"],
+        )
+      }
+      if (isCancelled(token)) return skipped(steps)
+    }
     if (recoveryBypassKey !== undefined) {
       recoveryBackoffBypass.set(warpProtocol, recoveryBypassKey)
       steps.push(`registration_cooldown bypass=recovery remaining=${Math.ceil(recoveryBypassBackoff / 1000)}s`)
@@ -2468,7 +2831,7 @@ export async function rotateEgress(
       let torStatus: string | undefined
       const hadWarp = Boolean(warpBefore) || Boolean(current.warp?.httpUrl)
       const hadTor = Boolean(torBefore)
-      if (hadWarp) {
+      if (hadWarp && !fallbackToTor) {
         if (!warpBefore) {
           warpFailure = { step: "not-running", error: "WARP is not running." }
         } else {
@@ -2624,7 +2987,9 @@ export async function rotateEgress(
           ...(warpFailure?.retryAfterMs !== undefined ? { retryAfterMs: warpFailure.retryAfterMs } : {}),
         }
       }
-      const finalIp = activeWarp?.exitIp ?? activeTor?.exitIp ?? current.exitIp
+      const finalIp = fallbackToTor
+        ? (activeTor?.exitIp ?? activeWarp?.exitIp ?? current.exitIp)
+        : (activeWarp?.exitIp ?? activeTor?.exitIp ?? current.exitIp)
       const partialFailure = warpFailure ?? torFailure
       const partialError = partialFailure
         ? [warpFailure ? `WARP: ${warpFailure.error}` : undefined, torFailure ? `Tor: ${torFailure.error}` : undefined]
@@ -2813,6 +3178,103 @@ export async function rotateEgress(
       }
     }
 
+    if (mode === "proxy") {
+      const previous = activeProxy
+      let selected: Awaited<ReturnType<typeof selectProxy>>
+      try {
+        selected = await selectProxy({ currentIp: current.exitIp, skipSameIp: true, steps })
+      } catch (error) {
+        const message = errorMessage(error)
+        const at = Date.now()
+        setEgressSnapshot({
+          ...current,
+          mode: "proxy",
+          phase: previous ? (current.phase === "active" ? "active" : "ready") : "failed",
+          step: previous ? undefined : "rotate",
+          error: message,
+          retryable: previous ? undefined : true,
+          installing: undefined,
+        })
+        logRotation({
+          at,
+          mode: "proxy",
+          status: "failed",
+          ipBefore: current.exitIp ?? null,
+          ipAfter: null,
+          step: "rotate",
+          error: message,
+        })
+        return rotationFailure("proxy", "rotate", message, current, steps)
+      }
+      if (isCancelled(token)) {
+        if (selected) await selected.proxy.bridge.close().catch(() => undefined)
+        return skipped(steps)
+      }
+      const now = Date.now()
+      if (!selected) {
+        const message = "No configured custom proxy answered the readiness probe."
+        // Restore the previous selection when it is still alive.
+        setEgressSnapshot({
+          ...current,
+          mode: "proxy",
+          phase: previous ? (current.phase === "active" ? "active" : "ready") : "failed",
+          step: previous ? undefined : "rotate",
+          error: message,
+          retryable: previous ? undefined : true,
+          installing: undefined,
+        })
+        logRotation({
+          at: now,
+          mode: "proxy",
+          status: "failed",
+          ipBefore: current.exitIp ?? null,
+          ipAfter: null,
+          step: "rotate",
+          error: message,
+        })
+        return rotationFailure("proxy", "rotate", message, current, steps)
+      }
+      activeProxy = selected.proxy
+      const ipAfter = selected.endIp ?? null
+      const previousEndpoint = current.proxy
+      setEgressSnapshot({
+        mode: "proxy",
+        phase: "ready",
+        proxy: {
+          httpUrl: selected.proxy.bridge.url,
+          ...(ipAfter ? { exitIp: ipAfter } : {}),
+          label: selected.proxy.label,
+        },
+        exitIp: ipAfter ?? undefined,
+        verifiedAt: now,
+        rotatedAt: now,
+        step: undefined,
+        error: undefined,
+        retryable: undefined,
+        installing: undefined,
+        ...historyFields({ ...current, proxy: previousEndpoint }),
+      })
+      if (previous) await previous.bridge.close().catch(() => undefined)
+      rotateFingerprintForNewExit(current.exitIp, ipAfter ?? undefined)
+      const status = ipAfter && current.exitIp && canonicalEgressIdentity(ipAfter) === canonicalEgressIdentity(current.exitIp)
+        ? "same_ip"
+        : "rotated"
+      logRotation({
+        at: now,
+        mode: "proxy",
+        status,
+        ipBefore: current.exitIp ?? null,
+        ipAfter,
+      })
+      return {
+        status,
+        mode: "proxy",
+        ip_before: current.exitIp ?? null,
+        ip_after: ipAfter,
+        steps,
+      }
+    }
+
     if (!activeTor) {
       const error = "Tor is not running. Enable Tor before rotating its circuit."
       const at = Date.now()
@@ -2954,6 +3416,27 @@ export async function rotateEgress(
         })
         return rotationFailure("hybrid", "rotate", message, current, steps)
       }
+      if (mode === "proxy") {
+        setEgressSnapshot({
+          ...current,
+          mode: "proxy",
+          phase: "failed",
+          step: "rotate",
+          error: message,
+          retryable: true,
+          installing: undefined,
+        })
+        logRotation({
+          at,
+          mode: "proxy",
+          status: "failed",
+          ipBefore: current.exitIp ?? null,
+          ipAfter: null,
+          step: "rotate",
+          error: message,
+        })
+        return rotationFailure("proxy", "rotate", message, current, steps)
+      }
       setEgressSnapshot({
         ...current,
         mode: "tor",
@@ -2992,6 +3475,8 @@ export async function shutdownEgressService(): Promise<void> {
   activeWarp = undefined
   activeWarpProtocol = undefined
   activeTor = undefined
+  activeProxy = undefined
+  proxyExitIps.clear()
   releaseOwnerLease()
   ownerValue = undefined
   started = false
@@ -3012,6 +3497,8 @@ export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {})
   activeWarp = undefined
   activeWarpProtocol = undefined
   activeTor = undefined
+  activeProxy = undefined
+  proxyExitIps.clear()
   queue = Promise.resolve()
   preemptGeneration += 1
   tunnelRequests = 0

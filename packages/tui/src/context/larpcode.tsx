@@ -6,7 +6,7 @@ import { useClient } from "./client"
 import { errorMessage } from "../util/error"
 import { parseEgressState, type LarpcodeEgressState } from "../util/egress-label"
 
-export type LarpcodeEgress = "direct" | "warp" | "tor" | "hybrid"
+export type LarpcodeEgress = "direct" | "warp" | "tor" | "hybrid" | "proxy"
 export type LarpcodeWarpProtocol = "wireguard" | "masque"
 export type LarpcodeEgressAction = "setup" | "test" | "rotate" | "stop"
 

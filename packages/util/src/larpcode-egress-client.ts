@@ -37,7 +37,7 @@ function failClosed(reason: string, mode?: EgressMode): RefreshResult {
     setEgressSnapshot({ mode: "direct", phase: "off" }, false)
     return { ok: false, error: reason }
   }
-  const label = selected === "warp" ? "WARP" : "Tor"
+  const label = selected === "warp" ? "WARP" : selected === "hybrid" ? "Hybrid" : selected === "proxy" ? "Custom proxy" : "Tor"
   setEgressSnapshot(
     {
       mode: selected,
@@ -91,6 +91,9 @@ export function applyClientDescriptor(descriptor: EgressClientDescriptor): void 
             exitIp: descriptor.exitIp,
           }
         : undefined,
+      proxy: descriptor.proxy?.httpUrl
+        ? { httpUrl: descriptor.proxy.httpUrl, ...(descriptor.exitIp ? { exitIp: descriptor.exitIp } : {}) }
+        : undefined,
     },
     false,
   )
@@ -120,7 +123,11 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
   if (
     !record ||
     record.ok !== true ||
-    (record.mode !== "direct" && record.mode !== "warp" && record.mode !== "tor" && record.mode !== "hybrid")
+    (record.mode !== "direct" &&
+      record.mode !== "warp" &&
+      record.mode !== "tor" &&
+      record.mode !== "hybrid" &&
+      record.mode !== "proxy")
   ) {
     return failClosed("egress descriptor was malformed")
   }
@@ -161,12 +168,18 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
                 : undefined,
           }
         : undefined,
+    proxy:
+      record.proxy && typeof record.proxy === "object"
+        ? { httpUrl: String((record.proxy as Record<string, unknown>).httpUrl ?? "") }
+        : undefined,
   }
   const hasWarpEndpoint = Boolean(descriptor.warp?.httpUrl)
   const hasTorEndpoint = Boolean(descriptor.tor?.socksUrl && descriptor.tor?.httpUrl)
+  const hasProxyEndpoint = Boolean(descriptor.proxy?.httpUrl)
   if (
     (descriptor.mode === "warp" && descriptor.ready && !hasWarpEndpoint) ||
     (descriptor.mode === "tor" && descriptor.ready && !hasTorEndpoint) ||
+    (descriptor.mode === "proxy" && descriptor.ready && !hasProxyEndpoint) ||
     (descriptor.mode === "hybrid" && descriptor.ready && !hasWarpEndpoint && !hasTorEndpoint)
   ) {
     return failClosed("egress descriptor was missing its proxy endpoint", descriptor.mode)

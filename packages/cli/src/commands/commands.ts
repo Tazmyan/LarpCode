@@ -478,8 +478,8 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         Spec.make("mode", {
           description: "Choose Direct, Cloudflare WARP, or Tor",
           params: {
-            mode: Argument.Literals("mode", ["direct", "warp", "tor", "hybrid"]).pipe(
-              Argument.withDescription("Egress mode: direct, warp, tor, or hybrid"),
+            mode: Argument.Literals("mode", ["direct", "warp", "tor", "hybrid", "proxy"]).pipe(
+              Argument.withDescription("Egress mode: direct, warp, tor, hybrid, or proxy"),
             ),
             protocol: Flag.Literals("protocol", ["masque", "wireguard"]).pipe(
               Flag.withDescription("WARP protocol for warp mode: masque (default) or wireguard"),

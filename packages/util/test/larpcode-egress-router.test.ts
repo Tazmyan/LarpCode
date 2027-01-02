@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import {
   EgressNotReadyError,
+  blockHybridTunnel,
+  clearHybridTunnelBlock,
   getEgressSnapshot,
   recordTunnelOutcome,
   resetEgressSnapshot,
@@ -19,6 +21,7 @@ import {
   matchesNoProxy,
   routeCertifiedFetch,
   routeFetch,
+  routeUsesEgress,
   seedEgressSnapshot,
   selectTransport,
   supportsCertifiedProxy,
@@ -567,6 +570,29 @@ describe("hybrid dual WARP/Tor routing", () => {
       recordTunnelOutcome("warp", "opencode.ai", { status: 200, durationMs: 80 }, now + 100 + i)
     }
     expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true }, now + 200)).toBe("warp")
+  })
+
+  test("routeUsesEgress recognizes hybrid per-request tunnel routes and rejects Direct", () => {
+    expect(routeUsesEgress("hybrid", { route: "warp" })).toBe(true)
+    expect(routeUsesEgress("hybrid", { route: "tor" })).toBe(true)
+    expect(routeUsesEgress("hybrid", { route: "direct" })).toBe(false)
+    expect(routeUsesEgress("warp", { route: "warp" })).toBe(true)
+    expect(routeUsesEgress("tor", { route: "tor" })).toBe(true)
+    expect(routeUsesEgress("tor", { route: "direct" })).toBe(false)
+    expect(routeUsesEgress("direct", { route: "direct" })).toBe(false)
+    // In hybrid mode a request decision never reports "hybrid"; it reports the tunnel chosen.
+    expect(routeUsesEgress("hybrid", decideRoute("hybrid", "https://opencode.ai/zen/v1", hybridBoth))).toBe(true)
+  })
+
+  test("blockHybridTunnel and clearHybridTunnelBlock manage per-host cooldowns", () => {
+    const now = 50_000
+    blockHybridTunnel("warp", "opencode.ai", 60_000, now)
+    expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true }, now + 1)).toBe("tor")
+    expect(selectHybridTunnel("api.kilo.ai", { warp: true, tor: true }, now + 1)).toBe("warp")
+    expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true }, now + 60_001)).toBe("warp")
+    blockHybridTunnel("warp", "opencode.ai", 60_000, now)
+    clearHybridTunnelBlock("warp", "opencode.ai")
+    expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true }, now + 1)).toBe("warp")
   })
 
   test("falls back to whichever single tunnel is ready in hybrid mode", () => {

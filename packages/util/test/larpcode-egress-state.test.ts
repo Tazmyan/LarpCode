@@ -12,6 +12,7 @@ import {
   larpcodeDataDir,
   logEgressDecision,
   markEgressRequest,
+  markIpOutcome,
   publicEgressState,
   readDiagTail,
   redactDiagnosticText,
@@ -189,6 +190,36 @@ describe("egress snapshot registry", () => {
 
     setEgressSnapshot({ mode: "warp", phase: "starting" })
     expect(markEgressRequest("warp", "api.kilo.ai")).toMatchObject({ phase: "starting" })
+  })
+
+  test("records per-exit outcomes and exposes cooldown/identity diagnostics publicly", () => {
+    setEgressSnapshot({ ...warpSnapshot, cooldownUntil: 5_000, cooldownMode: "warp", identityGeneration: 2 })
+    const projected = publicEgressState()
+    expect(projected.cooldownUntil).toBe(5_000)
+    expect(projected.cooldownMode).toBe("warp")
+    expect(projected.identityGeneration).toBe(2)
+
+    markIpOutcome("203.0.113.20", "limit", undefined, 1_000)
+    const afterLimit = getEgressSnapshot().ipUsage?.[0]
+    expect(afterLimit).toMatchObject({ ip: "203.0.113.20", limits: 1, lastLimitAt: 1_000 })
+    markIpOutcome("203.0.113.20", "success", undefined, 4_000)
+    expect(getEgressSnapshot().ipUsage?.[0]).toMatchObject({
+      successes: 1,
+      limits: 1,
+      lastSuccessAt: 4_000,
+      recoveredAt: 4_000,
+      recoveryMs: 3_000,
+    })
+
+    const marked = markEgressRequest("warp", "api.opencode.ai", "selected", {
+      status: 200,
+      outcome: "success",
+    })
+    const entry = marked.ipUsage?.find((item) => item.ip === "203.0.113.20") as
+      | (Record<string, unknown> | undefined)
+      | undefined
+    expect(entry).toMatchObject({ ip: "203.0.113.20", successes: 2 })
+    expect(entry?.outcome).toBeUndefined()
   })
 
   test("not-ready errors carry the tunnel label, step, error, and retryability", () => {

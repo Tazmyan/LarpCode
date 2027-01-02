@@ -29,6 +29,16 @@ import {
 } from "@opencode/util/larpcode-egress-state"
 import { inspect, torTransportBinaryStatus } from "@opencode/util/larpcode-dependencies"
 import { egressDiagnosticsExtra } from "@opencode/util/larpcode-diagnostics"
+import {
+  limitEvents,
+  noteIpTokens,
+} from "@opencode/util/larpcode-egress-history"
+import {
+  buildDashboardPayload,
+  buildExportPayload,
+  buildTokensPayload,
+} from "@opencode/util/larpcode-dashboard"
+import { collectUsage } from "@opencode/util/larpcode-usage"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { Effect, Option, Queue, Schema } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -104,6 +114,11 @@ export const LarpcodeEgressLayer = HttpRouter.use((router) =>
     yield* router.add("OPTIONS", "/_larpcode/egress/diagnostics", larpcodePreflight)
     yield* router.add("OPTIONS", "/_larpcode/egress/burned/clear", larpcodePreflight)
     yield* router.add("OPTIONS", "/_larpcode/egress/bridges/test", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/tokens", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/tokens/record", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/dashboard", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/usage", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/export", larpcodePreflight)
 
     yield* router.add(
       "GET",
@@ -300,6 +315,8 @@ export const LarpcodeEgressLayer = HttpRouter.use((router) =>
             const transport = line.trim().split(/\s+/)[0] ?? "bridge"
             return `${transport} [redacted]`
           }),
+          customProxies: settings.customProxies.map((entry) => entry.replace(/\/\/[^/@\s]+@/, "//[redacted]@")),
+          rotateUrl: settings.rotateUrl.replace(/([?&](?:token|key|api[_-]?key|secret|password|auth|signature|sig)=)[^&]*/gi, "$1[redacted]"),
         }
         const includeBridges = url.searchParams.get("includeBridges") === "1"
         const reportText = buildEgressDebugReport({
@@ -363,6 +380,125 @@ export const LarpcodeEgressLayer = HttpRouter.use((router) =>
         }
         const result = yield* Effect.promise(() => verifyTorConfig(bridges ? { bridges } : {}))
         return json({ ...result, torTransports: torTransportBinaryStatus() })
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/tokens",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const state = getEgressState()
+        return json(
+          buildTokensPayload({
+            exitIp: state.exitIp,
+            usageEntries: getIpUsage(),
+            limitEvents: limitEvents(200),
+          }),
+        )
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/tokens/record",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const parsed = yield* Effect.result(request.json)
+        const input =
+          parsed._tag === "Success" && parsed.success !== null && typeof parsed.success === "object" && !Array.isArray(parsed.success)
+            ? (parsed.success as Record<string, unknown>)
+            : {}
+        const tokens = input.tokens
+        if (typeof input.sessionID !== "string" || !input.sessionID.trim())
+          return json({ ok: false, error: "sessionID is required" }, 400)
+        if (!tokens || typeof tokens !== "object" || Array.isArray(tokens))
+          return json({ ok: false, error: "tokens must be an object" }, 400)
+        const counts = tokens as Record<string, unknown>
+        const components: number[] = []
+        for (const key of ["input", "output", "reasoning", "cacheRead", "cacheWrite"]) {
+          const raw = counts[key]
+          if (raw === undefined) continue
+          if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0)
+            return json({ ok: false, error: `tokens.${key} must be a non-negative number` }, 400)
+          components.push(Math.floor(raw))
+        }
+        if (
+          counts.total !== undefined &&
+          (typeof counts.total !== "number" || !Number.isFinite(counts.total) || counts.total < 0)
+        )
+          return json({ ok: false, error: "tokens.total must be a non-negative number" }, 400)
+        const total =
+          counts.total !== undefined
+            ? Math.floor(counts.total as number)
+            : components.reduce((sum, value) => sum + value, 0)
+        const state = getEgressState()
+        if (total > 0 && state.exitIp) noteIpTokens(state.exitIp, total)
+        return json({ ok: true, applied: total > 0 && Boolean(state.exitIp) ? total : 0 })
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/usage",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const url = new URL(request.url, "http://localhost")
+        const usage = yield* Effect.promise(() => collectUsage({ days: url.searchParams.get("days") ?? undefined }))
+        return json(usage)
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/dashboard",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const url = new URL(request.url, "http://localhost")
+        const localUsage = yield* Effect.promise(() =>
+          collectUsage({ days: url.searchParams.get("days") ?? undefined }),
+        )
+        const state = getEgressState()
+        return json(
+          buildDashboardPayload({
+            state,
+            usageEntries: getIpUsage(),
+            limitEvents: limitEvents(200),
+            localUsage,
+          }),
+        )
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/export",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const url = new URL(request.url, "http://localhost")
+        const localUsage = yield* Effect.promise(() =>
+          collectUsage({ days: url.searchParams.get("days") ?? undefined }),
+        )
+        const state = getEgressState()
+        return json(
+          buildExportPayload({
+            exitIp: state.exitIp,
+            usageEntries: getIpUsage(),
+            limitEvents: limitEvents(200),
+            rotations: getRotationHistory(100),
+            localUsage,
+          }),
+        )
       }),
     )
 

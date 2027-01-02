@@ -125,7 +125,14 @@ function pickSettings(raw: Record<string, unknown>): SettingsSnapshot {
     if (value >= 1 && value <= 10_000) out.autoRotateMaxPerHour = value
   }
   if (typeof raw.forceTor === "boolean") out.forceTor = raw.forceTor
-  if (raw.egress === "direct" || raw.egress === "warp" || raw.egress === "tor" || raw.egress === "hybrid") out.egress = raw.egress
+  if (
+    raw.egress === "direct" ||
+    raw.egress === "warp" ||
+    raw.egress === "tor" ||
+    raw.egress === "hybrid" ||
+    raw.egress === "proxy"
+  )
+    out.egress = raw.egress
   if (typeof raw.autoContinue === "boolean") out.autoContinue = raw.autoContinue
   // Legacy backups stored the same recovery toggle under resumeAfterRotation.
   if (raw.autoContinue === undefined && typeof raw.resumeAfterRotation === "boolean")
@@ -138,6 +145,16 @@ function pickSettings(raw: Record<string, unknown>): SettingsSnapshot {
     )
     if (errors.length === 0 && endpoints.length > 0) out.warpEndpoints = endpoints
   }
+  if (typeof raw.rotateUrl === "string" && LarpcodeSettings.validRotateUrl(raw.rotateUrl)) {
+    out.rotateUrl = raw.rotateUrl.trim()
+  }
+  if (Array.isArray(raw.customProxies)) {
+    const { proxies, errors } = LarpcodeSettings.normalizeCustomProxies(
+      raw.customProxies.filter((item): item is string => typeof item === "string"),
+    )
+    if (errors.length === 0 && proxies.length > 0) out.customProxies = proxies
+  }
+  if (typeof raw.chainProxiesViaWarp === "boolean") out.chainProxiesViaWarp = raw.chainProxiesViaWarp
   if (typeof raw.goFallback === "boolean") out.goFallback = raw.goFallback
   for (const key of ["streamFirstByteTimeoutMs", "streamIdleTimeoutMs", "toolWaitTimeoutMs"] as const) {
     const value = raw[key]

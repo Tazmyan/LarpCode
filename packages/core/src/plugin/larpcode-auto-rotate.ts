@@ -6,18 +6,26 @@ import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
-import { decideRoute } from "@opencode/util/larpcode-egress-router"
-import { isBurnedIp } from "@opencode/util/larpcode-egress-history"
+import { decideRoute, routeUsesEgress } from "@opencode/util/larpcode-egress-router"
+import {
+  isBurnedIp,
+  noteIpTokens,
+  noteIpUsage,
+  noteLimitEvent,
+  recoverLimitEvent,
+} from "@opencode/util/larpcode-egress-history"
 import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity"
 import {
   getEgressSnapshot,
   larpcodeDataDir,
+  markIpOutcome,
+  updateEgressSnapshot,
   writeDiag,
   type EgressMode,
   type EgressSnapshot,
 } from "@opencode/util/larpcode-egress-state"
 import { TRACE_VERIFY_TIMEOUT_MS, waitForWarpTrace } from "@opencode/util/larpcode-warp"
-import { Cause, Effect, Exit } from "effect"
+import { Cause, Effect, Exit, Stream } from "effect"
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import {
@@ -128,6 +136,10 @@ export const AUTO_COMPACT_POLL_MS = 500
 export const AUTO_COMPACT_START_DELAY_MS = 1_200
 export const AUTO_COMPACT_SETTLE_MS = 5_000
 export const AUTO_COMPACT_MIN_TOKENS = 1
+export const PEER_RECOVER_OK = 3
+export const PEER_CLEAN_WINDOW_MS = 120_000
+export const PEER_BARREN_THRESHOLD = 3
+export const STOP_QUIET_MS = 15_000
 export const TRACE_VERIFY_WAIT_MS = TRACE_VERIFY_TIMEOUT_MS
 
 export type ProbeState = "ok" | "limit" | "retry" | "unknown" | "failed" | "stopped"
@@ -190,6 +202,10 @@ export type AutoRotateTiming = {
   readonly autoCompactStartDelayMs: number
   readonly autoCompactSettleMs: number
   readonly autoCompactMinTokens: number
+  readonly peerRecoverOk: number
+  readonly peerCleanWindowMs: number
+  readonly peerBarrenThreshold: number
+  readonly stopQuietMs: number
   readonly probeMode: ProbeMode
   readonly ipCooldownMs: number
   readonly turnLatchMs: number
@@ -238,6 +254,10 @@ const DEFAULT_TIMING: AutoRotateTiming = {
   autoCompactStartDelayMs: AUTO_COMPACT_START_DELAY_MS,
   autoCompactSettleMs: AUTO_COMPACT_SETTLE_MS,
   autoCompactMinTokens: AUTO_COMPACT_MIN_TOKENS,
+  peerRecoverOk: PEER_RECOVER_OK,
+  peerCleanWindowMs: PEER_CLEAN_WINDOW_MS,
+  peerBarrenThreshold: PEER_BARREN_THRESHOLD,
+  stopQuietMs: STOP_QUIET_MS,
   probeMode: "none",
   ipCooldownMs: IP_COOLDOWN_MS,
   turnLatchMs: TURN_LATCH_MS,
@@ -248,7 +268,22 @@ function defaultProbeMode(): ProbeMode {
   return value === "1" || value === "true" || value === "yes" || value === "on" ? "pool" : "none"
 }
 
-let timing: AutoRotateTiming = { ...DEFAULT_TIMING, probeMode: defaultProbeMode() }
+function defaultAutoCompactMinTokens(): number {
+  const raw = process.env.LARPCODE_AUTO_COMPACT_TOKENS?.trim()
+  if (!raw) return AUTO_COMPACT_MIN_TOKENS
+  if (raw === "0") return 0
+  const parsed = Number(raw)
+  if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed)
+  // Non-numeric values mean "compact regardless of token count", matching
+  // opencode-infinite's OPENCODE_INFINITE_COMPACT_TOKENS.
+  return AUTO_COMPACT_MIN_TOKENS
+}
+
+let timing: AutoRotateTiming = {
+  ...DEFAULT_TIMING,
+  autoCompactMinTokens: defaultAutoCompactMinTokens(),
+  probeMode: defaultProbeMode(),
+}
 
 type ProbeContext = Pick<PluginContext, "session">
 
@@ -401,6 +436,16 @@ const autoState = {
   // retry marker set when compaction itself hit a free/shared-pool limit.
   compactAttempts: new Map<string, number>(),
   compactOnNextIp: new Set<string>(),
+  // Clean provider responses per exit identity. A burst of clean responses from
+  // sessions other than the one that hit the limit proves the current address
+  // still has capacity, so the limit can be retried without rotating/burning it.
+  peerClean: new Map<string, Array<{ readonly sessionID: string; readonly at: number }>>(),
+  // Same-IP peer resumes per root; after enough barren resumes we escalate to
+  // the normal rotation/compaction path instead of looping on a spent address.
+  peerResumes: new Map<string, { readonly ip: string; readonly count: number; readonly at: number }>(),
+  // Explicit user Stop/Cancel quiet window: late failure events for that chat
+  // must not immediately restart auto-recovery.
+  stopQuiet: new Map<string, number>(),
   waveCooldownUntil: 0,
   waveWindow: [] as number[],
 }
@@ -410,6 +455,56 @@ type SharedAutoResumeState = {
 }
 
 const SHARED_AUTO_RESUME_KEY = Symbol.for("larpcode.autoRotate.resumeState")
+
+// Last cumulative token total seen per session from `session.usage.updated`, so
+// only the increase is attributed to the current exit.
+const sessionUsageTotals = new Map<string, number>()
+
+function recordEgressOutcome(
+  ip: string | undefined | null,
+  outcome: "success" | "limit",
+  sessionID?: string,
+): void {
+  if (!ip) return
+  try {
+    noteIpUsage(ip, { outcome })
+  } catch {
+    /* usage persistence is best effort */
+  }
+  try {
+    markIpOutcome(ip, outcome)
+  } catch {
+    /* live usage view is best effort */
+  }
+  if (sessionID) {
+    try {
+      if (outcome === "limit") noteLimitEvent(sessionID, { ip })
+      else recoverLimitEvent(sessionID)
+    } catch {
+      /* limit timeline persistence is best effort */
+    }
+  }
+}
+
+function noteSessionUsageTokens(sessionID: string, total: number): void {
+  if (!sessionID || !Number.isFinite(total) || total < 0) return
+  const previous = sessionUsageTotals.get(sessionID)
+  sessionUsageTotals.delete(sessionID)
+  sessionUsageTotals.set(sessionID, total)
+  while (sessionUsageTotals.size > 500) {
+    const oldest = sessionUsageTotals.keys().next().value
+    if (oldest === undefined) break
+    sessionUsageTotals.delete(oldest)
+  }
+  if (previous === undefined || total <= previous) return
+  const snapshot = getEgressSnapshot()
+  if (snapshot.mode === "direct" || !snapshot.exitIp) return
+  try {
+    noteIpTokens(snapshot.exitIp, total - previous)
+  } catch {
+    /* usage persistence is best effort */
+  }
+}
 
 function sharedAutoResumeState(): SharedAutoResumeState {
   const global = globalThis as Record<symbol, SharedAutoResumeState | undefined>
@@ -438,8 +533,84 @@ function clearAutoResetState(): void {
   autoState.lastResumedIps.clear()
   autoState.compactAttempts.clear()
   autoState.compactOnNextIp.clear()
+  autoState.peerClean.clear()
+  autoState.peerResumes.clear()
+  autoState.stopQuiet.clear()
   autoState.waveCooldownUntil = 0
   autoState.waveWindow.length = 0
+  sessionUsageTotals.clear()
+}
+
+function recordPeerClean(sessionID: string): void {
+  if (!sessionID || isProbeSessionID(sessionID)) return
+  const identity = canonicalEgressIdentity(getEgressSnapshot().exitIp) || ""
+  if (!identity) return
+  const now = Date.now()
+  const cutoff = now - Math.max(0, timing.peerCleanWindowMs)
+  const list = (autoState.peerClean.get(identity) ?? []).filter((entry) => entry.at >= cutoff)
+  list.push({ sessionID, at: now })
+  autoState.peerClean.set(identity, list.slice(-64))
+  // A clean response from a root that previously needed a same-IP peer resume
+  // proves the address recovered; reset that root's barren counter.
+  const prior = autoState.peerResumes.get(sessionID)
+  if (prior?.ip === identity) autoState.peerResumes.delete(sessionID)
+}
+
+function peerRecoveryReady(roots: ReadonlyArray<string>, exitIp: string): boolean {
+  const identity = canonicalEgressIdentity(exitIp) || ""
+  if (!identity) return false
+  const now = Date.now()
+  const cutoff = now - Math.max(0, timing.peerCleanWindowMs)
+  let peers = 0
+  for (const entry of autoState.peerClean.get(identity) ?? []) {
+    if (entry.at < cutoff) continue
+    if (roots.includes(entry.sessionID)) continue
+    peers += 1
+  }
+  if (peers < Math.max(1, Math.floor(timing.peerRecoverOk))) return false
+  const threshold = Math.max(1, Math.floor(timing.peerBarrenThreshold))
+  for (const root of roots) {
+    const prior = autoState.peerResumes.get(root)
+    const count = prior && prior.ip === identity ? prior.count : 0
+    if (count >= threshold) return false
+  }
+  return true
+}
+
+function notePeerResume(roots: ReadonlyArray<string>, exitIp: string): void {
+  const identity = canonicalEgressIdentity(exitIp) || ""
+  if (!identity) return
+  const now = Date.now()
+  for (const root of roots) {
+    const prior = autoState.peerResumes.get(root)
+    const count = prior && prior.ip === identity ? prior.count + 1 : 1
+    autoState.peerResumes.set(root, { ip: identity, count, at: now })
+  }
+}
+
+function stopQuietActive(sessionID: string, now = Date.now()): boolean {
+  const until = autoState.stopQuiet.get(sessionID)
+  if (until === undefined) return false
+  if (until <= now) {
+    autoState.stopQuiet.delete(sessionID)
+    return false
+  }
+  return true
+}
+
+function noteUserStop(sessionID: string): void {
+  if (!sessionID) return
+  const now = Date.now()
+  const quietMs = Math.max(0, timing.stopQuietMs)
+  if (quietMs <= 0) return
+  autoState.stopQuiet.set(sessionID, now + quietMs)
+  autoState.queue = autoState.queue.filter((trigger) => trigger.sessionID !== sessionID)
+  autoState.lastPromptAt.delete(sessionID)
+  autoState.recoveringRoots.delete(sessionID)
+  autoState.barrenStreaks.delete(sessionID)
+  autoState.compactOnNextIp.delete(sessionID)
+  abandonWaiter(sessionID)
+  diag(`stop-quiet session=${sessionID} quiet_ms=${quietMs}`)
 }
 
 function plainSleep(ms: number): Promise<void> {
@@ -1488,12 +1659,23 @@ function hasWork(): boolean {
   return hasPending() || state.rotationRequested
 }
 
+function syncCooldownDiagnostics(): void {
+  updateEgressSnapshot(
+    {
+      ...(state.cooldownUntil > 0 ? { cooldownUntil: state.cooldownUntil } : { cooldownUntil: undefined }),
+      ...(state.cooldownMode !== undefined ? { cooldownMode: state.cooldownMode } : { cooldownMode: undefined }),
+    },
+    false,
+  )
+}
+
 function clearStaleCooldown(now: number): void {
   if (state.cooldownUntil === 0) return
   const mode = LarpcodeSettings.resolved().egress
   if ((state.cooldownMode !== undefined && state.cooldownMode !== mode) || now >= state.cooldownUntil) {
     state.cooldownUntil = 0
     state.cooldownMode = undefined
+    syncCooldownDiagnostics()
   }
 }
 
@@ -1506,6 +1688,7 @@ function noteCooldown(mode: string, retryAfterMs: number | undefined): void {
   if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0) return
   state.cooldownUntil = Math.max(state.cooldownUntil, Date.now() + retryAfterMs)
   state.cooldownMode = mode
+  syncCooldownDiagnostics()
 }
 
 function pruneReady(current: number): void {
@@ -1864,7 +2047,7 @@ function autoResetPlan(url: string): AutoResetPlan {
   const snapshot = getEgressSnapshot()
   if (snapshot.mode !== mode) return { kind: "counters" }
   const decision = decideRoute(snapshot.mode, url, snapshot)
-  if (decision.route !== mode) return { kind: "counters" }
+  if (!routeUsesEgress(mode, decision)) return { kind: "counters" }
   if (snapshot.phase === "ready" || snapshot.phase === "active") return { kind: "rotate", mode }
   if (snapshot.phase === "starting" || snapshot.phase === "rotating") return { kind: "wait" }
   return { kind: "counters" }
@@ -2886,6 +3069,28 @@ async function waitForAutoResetPlan(url: string, gen: number): Promise<AutoReset
   return plan
 }
 
+/**
+ * Whether a chat carries a goal and its trailing failure was this free-pool
+ * refusal. The goal plugin pauses an active goal with "The session failed: ..."
+ * on that failure; calling `goal resume` then continues through the goal loop
+ * instead of adding a plain synthetic "continue" on top of a paused goal.
+ */
+async function goalPausedByFreeLimit(ctx: ProbeContext, sessionID: string, gen: number): Promise<boolean> {
+  if (typeof (ctx.session as { readonly command?: unknown }).command !== "function") return false
+  const result = await runSessionEffect(() =>
+    ctx.session.context({ sessionID: Session.ID.make(sessionID) }),
+  )
+  if (gen !== autoState.generation || !result.ok) return false
+  const ordered = Array.isArray(result.value) ? result.value : []
+  const hasGoal = ordered.some((raw) => {
+    const info = messageInfo(raw)
+    const metadata = messageRecord(info?.metadata) ?? messageRecord(messageRecord(raw)?.metadata)
+    return metadata?.source === "goal" || typeof metadata?.goalID === "string"
+  })
+  if (!hasGoal) return false
+  return findTrailingFreeLimitErrorId(ordered) !== null
+}
+
 async function runAutoResetPass(
   ctx: ProbeContext,
   services: AutoResetServices,
@@ -2938,15 +3143,32 @@ async function runAutoResetPass(
   if (gen !== autoState.generation) return {}
 
   let compacted: string | undefined
-  if (plan.kind === "rotate") {
-    const exitIp = canonicalEgressIdentity(getEgressSnapshot().exitIp) || "unknown"
+  let peerRecovered = false
+  const exitIp = canonicalEgressIdentity(getEgressSnapshot().exitIp) || ""
+  peerRecovered =
+    plan.kind === "rotate" &&
+    exitIp !== "" &&
+    !isBurnedIp(exitIp) &&
+    peerRecoveryReady(triggerRoots, exitIp)
+  if (peerRecovered) {
+    // Other sessions are still getting clean answers from this exit: resume
+    // on the same IP instead of burning an address that still has capacity.
+    notePeerResume(triggerRoots, exitIp)
+    recovered = true
+    step = "peer-recovery"
+    probe = "ok"
+    writeDiag(
+      `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=peer-recovery ip=${exitIp} recovered=true`,
+    )
+  }
+  if (plan.kind === "rotate" && !peerRecovered) {
     const threshold = Math.max(1, Math.floor(timing.autoCompactBarrenThreshold))
     for (const root of triggerRoots) {
       if (gen !== autoState.generation) return {}
       const retryCompact = autoState.compactOnNextIp.delete(root)
       const previous = autoState.barrenStreaks.get(root)
-      const count = previous && previous.exitIp === exitIp ? previous.count + 1 : 1
-      autoState.barrenStreaks.set(root, { exitIp, count, at: Date.now() })
+      const count = previous && previous.exitIp === (exitIp || "unknown") ? previous.count + 1 : 1
+      autoState.barrenStreaks.set(root, { exitIp: exitIp || "unknown", count, at: Date.now() })
       if (!retryCompact && count < threshold) continue
       const outcome = await maybeAutoCompactRoot(ctx, services, { root, url, mode: plan.mode }, gen)
       if (gen !== autoState.generation) return {}
@@ -2958,17 +3180,26 @@ async function runAutoResetPass(
     }
   }
 
-  if (plan.kind === "rotate") {
-    const rotated = await autoResetRotateUntilClear(ctx, url, plan.mode, gen)
-    if (gen !== autoState.generation) return {}
-    egress = rotated.egress ?? egress
-    probe = rotated.probe ?? probe
-    rounds = rotated.rounds
-    recovered = rotated.recovered
-    step = rotated.step ?? step
-    error = rotated.error ?? error
-    retryAfterMs = rotated.retryAfterMs
+  if (plan.kind === "rotate" && !peerRecovered) {
+    const quiet = triggerRoots.every((root) => stopQuietActive(root))
+    if (!quiet) {
+      const rotated = await autoResetRotateUntilClear(ctx, url, plan.mode, gen)
+      if (gen !== autoState.generation) return {}
+      egress = rotated.egress ?? egress
+      probe = rotated.probe ?? probe
+      rounds = rotated.rounds
+      recovered = rotated.recovered
+      step = rotated.step ?? step
+      error = rotated.error ?? error
+      retryAfterMs = rotated.retryAfterMs
+    }
     if (!recovered) {
+      if (quiet) {
+        writeDiag(
+          `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=stopped step=stop-quiet`,
+        )
+        return {}
+      }
       const retryValue =
         typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
           ? retryAfterMs
@@ -2988,19 +3219,25 @@ async function runAutoResetPass(
   for (const participant of participants) autoState.recoveringRoots.set(participant, markedAt)
   const autoContinue = LarpcodeSettings.resolved().autoContinue
   writeDiag(
-    `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=${plan.kind === "rotate" ? `rotate:${plan.mode}` : "counters"} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} recovered=${plan.kind === "rotate" ? recovered : "counters"} reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryAfterMs ?? 0} participants=${participants.join(",") || "none"} continues=${autoContinue ? "on" : "off"} suppressed_peers=${suppressedPeers}`,
+    `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=${peerRecovered ? "peer-recovery" : plan.kind === "rotate" ? `rotate:${plan.mode}` : "counters"} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} recovered=${plan.kind === "rotate" ? recovered : "counters"} reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryAfterMs ?? 0} participants=${participants.join(",") || "none"} continues=${autoContinue ? "on" : "off"} suppressed_peers=${suppressedPeers}`,
   )
   if (!autoContinue) return {}
 
   const resumeState = sharedAutoResumeState()
   for (const sessionID of participants) {
     if (gen !== autoState.generation) return {}
+    if (stopQuietActive(sessionID)) {
+      writeDiag(`[auto-reset] prompt skipped session=${sessionID} reason=stop-quiet`)
+      continue
+    }
     if (resumeState.inFlight.has(sessionID)) {
       writeDiag(`[auto-reset] prompt skipped in-flight session=${sessionID}`)
       continue
     }
     resumeState.inFlight.add(sessionID)
     try {
+      const goalPaused = await goalPausedByFreeLimit(ctx, sessionID, gen)
+      if (gen !== autoState.generation) return {}
       // Revert trailing barren/free-limit retry rows before resuming so old
       // visible "continue" prompts or failed re-runs do not pile up in the chat.
       const cleaned = await cleanTrailingRetries(ctx, sessionID, gen)
@@ -3026,6 +3263,28 @@ async function runAutoResetPass(
             continue
           }
         }
+      }
+      if (stopQuietActive(sessionID)) {
+        writeDiag(`[auto-reset] prompt skipped session=${sessionID} reason=stop-quiet`)
+        continue
+      }
+      if (goalPaused) {
+        const resumedGoal = await runSessionEffect(() =>
+          ctx.session.command({
+            sessionID: Session.ID.make(sessionID),
+            name: "goal",
+            text: "resume",
+          }),
+        )
+        if (gen !== autoState.generation) return {}
+        if (resumedGoal.ok) {
+          autoState.lastPromptAt.set(sessionID, Date.now())
+          writeDiag(`[auto-reset] resumed session=${sessionID} goal=true`)
+          continue
+        }
+        console.warn(
+          `[larpcode-auto-rotate] goal resume failed for ${sessionID}, falling back to continue: ${errorText(resumedGoal.error)}`,
+        )
       }
       // Resume through a synthetic message: it wakes the session without
       // adding a visible user "continue" bubble to the transcript.
@@ -3205,6 +3464,7 @@ function clearAutoRotateState(): void {
   state.retryWaiting = false
   state.cooldownUntil = 0
   state.cooldownMode = undefined
+  syncCooldownDiagnostics()
   state.controller = undefined
   state.probeModel = undefined
   controllerFailure = undefined
@@ -3237,6 +3497,11 @@ export function resetAutoRotateState(): void {
   clearAutoResetState()
 }
 
+/** Test seam: simulate an explicit Stop/Cancel quiet-window event. */
+export function _noteUserStopForTests(sessionID: string): void {
+  noteUserStop(sessionID)
+}
+
 /** Test seam: clear module state and pending waits without touching processes. */
 export function _resetAutoRotateForTests(overrides: AutoRotateTestOverrides = {}): void {
   clearAutoRotateState()
@@ -3261,10 +3526,23 @@ export const Plugin = define({
         if (isProbeSessionID(sessionID)) return
         if (!isOpencodeURL(event.request.url)) return
         const status = event.response.status
+        if (status >= 200 && status < 300) {
+          // Clean provider answers from another chat prove the current exit IP
+          // still has capacity; count them for same-IP peer recovery and the
+          // persisted per-exit success/recovery statistics.
+          recordEgressOutcome(getEgressSnapshot().exitIp, "success", sessionID)
+          recordPeerClean(sessionID)
+          return
+        }
         if (status !== 429 && status !== 403) return
+        if (stopQuietActive(sessionID)) {
+          diag(`suppress session=${sessionID} reason=stop-quiet`)
+          return
+        }
 
         const body = yield* Effect.promise(() => readBody(event.response))
         if (!QUOTA_BODY.test(body)) return
+        recordEgressOutcome(getEgressSnapshot().exitIp, "limit", sessionID)
 
         const settings = LarpcodeSettings.resolved()
         if (settings.autoReset) {
@@ -3288,7 +3566,7 @@ export const Plugin = define({
           return
         }
         const decision = decideRoute(snapshot.mode, event.request.url, snapshot)
-        if (decision.route !== mode || decision.reason === "not-ready") {
+        if (!routeUsesEgress(mode, decision) || decision.reason === "not-ready") {
           // The request actually left Direct (loopback/private or a non-Tor
           // host), so rotating the tunnel would burn the wrong mode.
           abandonWaiter(sessionID)
@@ -3341,6 +3619,10 @@ export const Plugin = define({
       Effect.gen(function* () {
         const sessionID = String(event.sessionID)
         if (isProbeSessionID(sessionID)) return
+        if (stopQuietActive(sessionID)) {
+          abandonWaiter(sessionID)
+          return
+        }
         if (LarpcodeSettings.resolved().autoReset) {
           // Auto reset drives recovery by prompting "continue" after the wave
           // settles; the retry hook only drops any legacy waiter and never
@@ -3443,5 +3725,40 @@ export const Plugin = define({
     yield* ctx.session.hook("retry", retry)
     yield* ctx.session.hook("prompt", prompt)
     yield* ctx.session.hook("experimental.idle", idle)
+
+    // Explicit user Stop/Cancel opens a short quiet window so late failure
+    // events for that chat cannot immediately restart auto-recovery or resume.
+    const eventDomain = (ctx as { readonly event?: PluginContext["event"] }).event
+    if (eventDomain) {
+      yield* eventDomain
+        .subscribe({ types: ["session.execution.interrupted"] })
+        .pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              if (event.type === "session.execution.interrupted" && event.data.reason === "user") {
+                noteUserStop(String(event.data.sessionID))
+              }
+            }),
+          ),
+          Effect.catchCause(() => Effect.void),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+      // `session.usage.updated` carries cumulative session tokens; attribute
+      // only the delta to the exit that served it.
+      yield* eventDomain
+        .subscribe({ types: ["session.usage.updated"] })
+        .pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              if (event.type !== "session.usage.updated") return
+              const tokens = event.data.tokens
+              const total = tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write
+              noteSessionUsageTokens(String(event.data.sessionID), total)
+            }),
+          ),
+          Effect.catchCause(() => Effect.void),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+    }
   }),
 })

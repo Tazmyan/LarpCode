@@ -116,7 +116,7 @@ jobs:
             build_flags: --single --baseline
             binary: packages/cli/dist-cli-darwin/cli-darwin-x64-baseline/bin/opencode
           - arch: arm64
-            runner: macos-15
+            runner: macos-26
             build_flags: --single
             binary: packages/cli/dist-cli-darwin/cli-darwin-arm64/bin/opencode
     timeout-minutes: 60
@@ -204,7 +204,7 @@ jobs:
             cli: packages/cli/dist/cli-linux-arm64/bin/opencode
             output: dist/desktop/*
           - label: darwin-arm64
-            runner: macos-15
+            runner: macos-26
             target: darwin-arm64
             baseline: ""
             cli: packages/cli/dist/cli-darwin-arm64/bin/opencode

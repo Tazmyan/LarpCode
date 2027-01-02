@@ -12,7 +12,7 @@ function file() {
   return path.join(roots("opencode").data, "larpcode-settings.json")
 }
 
-export type Egress = "direct" | "warp" | "tor" | "hybrid"
+export type Egress = "direct" | "warp" | "tor" | "hybrid" | "proxy"
 export type WarpProtocol = "wireguard" | "masque"
 export type Key = "autoRotate" | "autoReset" | "forceTor" | "egress" | "warpProtocol" | "goFallback"
 export type Source = "env" | "file" | "default"
@@ -24,6 +24,8 @@ export const TOR_BRIDGE_TRANSPORT_IDS = ["obfs4", "snowflake", "meek_lite", "mee
 export const MAX_TOR_BRIDGES = 64
 export const MAX_TOR_BRIDGE_LENGTH = 1024
 export const MAX_WARP_ENDPOINTS = 16
+export const MAX_CUSTOM_PROXIES = 500
+export const MAX_PROXY_LENGTH = 2048
 
 export type Stored = {
   autoRotate?: boolean
@@ -41,6 +43,9 @@ export type Stored = {
   torBridges?: string[]
   warpUpstreamProxy?: string
   warpEndpoints?: string[]
+  rotateUrl?: string
+  customProxies?: string[]
+  chainProxiesViaWarp?: boolean
   streamFirstByteTimeoutMs?: number
   streamIdleTimeoutMs?: number
   toolWaitTimeoutMs?: number
@@ -63,6 +68,9 @@ export type Resolved = {
   torBridges: string[]
   warpUpstreamProxy: string
   warpEndpoints: string[]
+  rotateUrl: string
+  customProxies: string[]
+  chainProxiesViaWarp: boolean
   streamFirstByteTimeoutMs: number
   streamIdleTimeoutMs: number
   toolWaitTimeoutMs: number
@@ -97,6 +105,9 @@ export const Defaults: Resolved = {
   torBridges: [],
   warpUpstreamProxy: "",
   warpEndpoints: [],
+  rotateUrl: "",
+  customProxies: [],
+  chainProxiesViaWarp: true,
   streamFirstByteTimeoutMs: 90_000,
   streamIdleTimeoutMs: 120_000,
   toolWaitTimeoutMs: 600_000,
@@ -198,6 +209,82 @@ function envWarpEndpoints(): string[] | undefined {
   return endpoints.length > 0 ? endpoints : undefined
 }
 
+/**
+ * Normalize user-supplied proxy entries. Accepts an array or a
+ * whitespace/comma/semicolon separated string. Bare `host:port` entries are
+ * treated as `http://host:port`; only explicit user configuration is accepted
+ * (never an automatic/public proxy pool).
+ */
+export function normalizeCustomProxies(input: string | readonly string[]): { proxies: string[]; errors: string[] } {
+  const raw = typeof input === "string" ? input.split(/[\s,;]+/) : input.flatMap((item) => item.split(/[\s,;]+/))
+  const proxies: string[] = []
+  const errors: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    let value = item.trim()
+    if (!value) continue
+    if (value.length > MAX_PROXY_LENGTH) {
+      errors.push(`proxy entry exceeds ${MAX_PROXY_LENGTH} characters`)
+      continue
+    }
+    if (/[\u0000-\u001f\u007f]/.test(value)) {
+      errors.push("proxy entry contains control characters")
+      continue
+    }
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) value = `http://${value}`
+    let url: URL
+    try {
+      url = new URL(value)
+    } catch {
+      errors.push(`invalid proxy URL: ${value.slice(0, 64)}`)
+      continue
+    }
+    const protocol = url.protocol.toLowerCase()
+    if (protocol !== "http:" && protocol !== "https:" && protocol !== "socks5:" && protocol !== "socks5h:") {
+      errors.push(`unsupported proxy scheme (use http, https, socks5, or socks5h): ${value.slice(0, 64)}`)
+      continue
+    }
+    if (!url.hostname || !url.port) {
+      errors.push(`proxy URL must include a host and port: ${value.slice(0, 64)}`)
+      continue
+    }
+    const normalized = url.href
+    if (seen.has(normalized)) continue
+    seen.add(normalized)
+    proxies.push(normalized)
+    if (proxies.length > MAX_CUSTOM_PROXIES) {
+      errors.push(`at most ${MAX_CUSTOM_PROXIES} custom proxies are supported`)
+      break
+    }
+  }
+  return { proxies, errors }
+}
+
+/** Empty, or an http(s) URL. Used for the opt-in change-IP webhook. */
+export function validRotateUrl(value: string): boolean {
+  const trimmed = value.trim()
+  if (trimmed === "") return true
+  try {
+    const url = new URL(trimmed)
+    return (url.protocol === "http:" || url.protocol === "https:") && url.hostname.length > 0
+  } catch {
+    return false
+  }
+}
+
+function storedCustomProxies(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const { proxies } = normalizeCustomProxies(value.filter((item): item is string => typeof item === "string"))
+  return proxies.length > 0 ? proxies : undefined
+}
+
+function envCustomProxies(): string[] | undefined {
+  const value = process.env.LARPCODE_CUSTOM_PROXIES
+  if (!value || !value.trim()) return undefined
+  const { proxies } = normalizeCustomProxies(value)
+  return proxies.length > 0 ? proxies : undefined
+}
+
 function storedWarpUpstreamProxy(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined
   const trimmed = value.trim()
@@ -245,7 +332,7 @@ function envNumber(name: string): number | undefined {
 }
 
 function isEgress(value: unknown): value is Egress {
-  return value === "direct" || value === "warp" || value === "tor" || value === "hybrid"
+  return value === "direct" || value === "warp" || value === "tor" || value === "hybrid" || value === "proxy"
 }
 
 function envEgress(name: string): Egress | undefined {
@@ -374,6 +461,17 @@ export function resolved(): Resolved {
     warpUpstreamProxy:
       envWarpUpstreamProxy() ?? storedWarpUpstreamProxy(state.warpUpstreamProxy) ?? Defaults.warpUpstreamProxy,
     warpEndpoints: envWarpEndpoints() ?? storedWarpEndpoints(state.warpEndpoints) ?? Defaults.warpEndpoints,
+    rotateUrl:
+      envString("LARPCODE_ROTATE_URL") !== undefined && validRotateUrl(envString("LARPCODE_ROTATE_URL") ?? "")
+        ? (envString("LARPCODE_ROTATE_URL") ?? "")
+        : storedString(state.rotateUrl) !== undefined && validRotateUrl(storedString(state.rotateUrl) ?? "")
+          ? (storedString(state.rotateUrl) ?? "").trim()
+          : Defaults.rotateUrl,
+    customProxies: envCustomProxies() ?? storedCustomProxies(state.customProxies) ?? Defaults.customProxies,
+    chainProxiesViaWarp:
+      envBool("LARPCODE_CHAIN_PROXIES_VIA_WARP") ??
+      storedBool(state.chainProxiesViaWarp) ??
+      Defaults.chainProxiesViaWarp,
     streamFirstByteTimeoutMs:
       envNumber("LARPCODE_STREAM_FIRST_BYTE_TIMEOUT_MS") ??
       storedNumber(state.streamFirstByteTimeoutMs) ??
@@ -435,6 +533,9 @@ export function set(patch: Patch): Resolved {
     torBridges: storedTorBridges(current.torBridges),
     warpUpstreamProxy: storedString(current.warpUpstreamProxy),
     warpEndpoints: storedWarpEndpoints(current.warpEndpoints),
+    rotateUrl: storedString(current.rotateUrl),
+    customProxies: storedCustomProxies(current.customProxies),
+    chainProxiesViaWarp: storedBool(current.chainProxiesViaWarp),
     streamFirstByteTimeoutMs: storedNumber(current.streamFirstByteTimeoutMs),
     streamIdleTimeoutMs: storedNumber(current.streamIdleTimeoutMs),
     toolWaitTimeoutMs: storedNumber(current.toolWaitTimeoutMs),
@@ -463,7 +564,7 @@ export function set(patch: Patch): Resolved {
     next.autoJbCatalogTtlHours = Math.floor(value)
   }
   if (patch.egress !== undefined) {
-    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, tor, or hybrid")
+    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, tor, hybrid, or proxy")
     next.egress = patch.egress
     next.forceTor = patch.egress === "tor"
   } else if (patch.forceTor !== undefined) {
@@ -486,6 +587,18 @@ export function set(patch: Patch): Resolved {
     if (normalized.errors.length > 0) throw new Error(`invalid warpEndpoints: ${normalized.errors[0]}`)
     next.warpEndpoints = normalized.endpoints
   }
+  if (patch.rotateUrl !== undefined) {
+    const value = String(patch.rotateUrl).trim()
+    if (!validRotateUrl(value)) throw new Error("rotateUrl must be empty or an http(s) URL")
+    next.rotateUrl = value
+  }
+  if (patch.customProxies !== undefined) {
+    if (!Array.isArray(patch.customProxies)) throw new Error("customProxies must be an array of proxy URLs")
+    const normalized = normalizeCustomProxies(patch.customProxies)
+    if (normalized.errors.length > 0) throw new Error(`invalid customProxies: ${normalized.errors[0]}`)
+    next.customProxies = normalized.proxies
+  }
+  if (patch.chainProxiesViaWarp !== undefined) next.chainProxiesViaWarp = Boolean(patch.chainProxiesViaWarp)
   if (patch.autoRotateMaxPerHour !== undefined) {
     const value = Number(patch.autoRotateMaxPerHour)
     if (!Number.isFinite(value) || value < 1) throw new Error("autoRotateMaxPerHour must be at least 1")

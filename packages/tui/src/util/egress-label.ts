@@ -2,7 +2,7 @@ import type { PublicEgressState } from "@opencode/util/larpcode-egress-state"
 
 export type LarpcodeEgressState = PublicEgressState
 
-const MODES = new Set(["direct", "warp", "tor", "hybrid"])
+const MODES = new Set(["direct", "warp", "tor", "hybrid", "proxy"])
 const PHASES = new Set(["off", "starting", "ready", "active", "rotating", "failed", "stopping"])
 
 function isMode(value: unknown): value is LarpcodeEgressState["mode"] {
@@ -114,7 +114,14 @@ export function compactEgressLabel(state: LarpcodeEgressState | undefined, fallb
 export function describeEgressState(state: LarpcodeEgressState | undefined, fallbackMode = "direct"): string {
   if (!state) return `Network route is ${fallbackMode}.`
   if (state.mode === "direct" || state.phase === "off") return "Direct: no tunnel. Uses your normal connection."
-  const label = state.mode === "warp" ? "Cloudflare WARP" : state.mode === "hybrid" ? "Hybrid (WARP + Tor)" : "Tor"
+  const label =
+    state.mode === "warp"
+      ? "Cloudflare WARP"
+      : state.mode === "hybrid"
+        ? "Hybrid (WARP + Tor)"
+        : state.mode === "proxy"
+          ? "Custom proxy"
+          : "Tor"
   const parts = [`${label}: ${state.phase}`]
   if (state.exitIp) parts.push(`exit IP ${state.exitIp}`)
   if (state.step) parts.push(state.step)

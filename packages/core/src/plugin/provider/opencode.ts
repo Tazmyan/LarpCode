@@ -180,6 +180,22 @@ function oauth(http: HttpClient.HttpClient) {
   } satisfies IntegrationOAuthMethodRegistration
 }
 
+// LarpCode: the free gateway accepts larger contexts than the shipped catalog
+// defaults for these three models. Raising the limit lets compaction use the
+// real window; if the provider still refuses a request, LarpCode's compact
+// retry handles the 413/400. Set LARPCODE_FREE_CONTEXT_OVERRIDES=0 to keep the
+// catalog defaults.
+export const FREE_MODEL_CONTEXT_OVERRIDES: Readonly<Record<string, { readonly context?: number; readonly input?: number }>> = {
+  "deepseek-v4.1-flash-free": { context: 262_144 },
+  "nemotron-3.5-lightning-free": { context: 490_000 },
+  "big-pickle": { context: 305_000, input: 305_000 },
+}
+
+export function freeContextOverridesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = (env.LARPCODE_FREE_CONTEXT_OVERRIDES ?? "").trim().toLowerCase()
+  return !["0", "false", "off", "no"].includes(value)
+}
+
 export const OpencodePlugin = define<
   | HttpClient.HttpClient
   | Bus.Service
@@ -493,6 +509,20 @@ export const OpencodePlugin = define<
     yield* ctx.model.transform((models) => {
       const item = models.provider.get(Provider.ID.opencode)
       if (!item) return
+      if (freeContextOverridesEnabled()) {
+        for (const model of models.list(item.provider.id)) {
+          const override = FREE_MODEL_CONTEXT_OVERRIDES[String(model.id)]
+          if (!override) continue
+          models.update(item.provider.id, model.id, (draft) => {
+            if (override.context !== undefined && override.context > draft.limit.context) {
+              draft.limit = { ...draft.limit, context: override.context }
+            }
+            if (override.input !== undefined && override.input > draft.limit.input) {
+              draft.limit = { ...draft.limit, input: override.input }
+            }
+          })
+        }
+      }
       const hasKey = Boolean(
         process.env.OPENCODE_API_KEY ||
           snapshot.connection ||

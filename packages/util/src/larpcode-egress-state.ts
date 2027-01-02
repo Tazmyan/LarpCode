@@ -10,7 +10,7 @@ import { dirname, join } from "node:path"
 import { roots } from "#global-roots"
 import { canonicalEgressIdentity } from "./larpcode-egress-identity.js"
 
-export type EgressMode = "direct" | "warp" | "tor" | "hybrid"
+export type EgressMode = "direct" | "warp" | "tor" | "hybrid" | "proxy"
 export type EgressPhase = "off" | "starting" | "ready" | "active" | "rotating" | "failed" | "stopping"
 export type RouteReason =
   | "selected"
@@ -38,6 +38,12 @@ export type TorEndpoint = {
   readonly httpPort?: number
   readonly controlPort?: number
   readonly exitIp?: string
+}
+
+export type ProxyEndpoint = {
+  readonly httpUrl: string
+  readonly exitIp?: string
+  readonly label?: string
 }
 
 export type LastRequest = {
@@ -69,6 +75,16 @@ export type BurnedIpEntry = {
   mode?: string
 }
 
+export type LimitEvent = {
+  readonly at: number
+  readonly sessionID: string
+  readonly kind: "limit"
+  readonly ip?: string
+  readonly reason?: string
+  recoveredAt?: number
+  recoveryMs?: number
+}
+
 export type IpUsageEntry = {
   ip: string
   requests: number
@@ -76,6 +92,16 @@ export type IpUsageEntry = {
   firstAt: number
   lastAt: number
   burnedAt?: number
+  /** Clean (2xx) provider answers attributed to this exit. */
+  successes?: number
+  /** Confirmed quota refusals attributed to this exit. */
+  limits?: number
+  lastSuccessAt?: number
+  lastLimitAt?: number
+  /** Last time a clean answer followed a quota refusal on this exit. */
+  recoveredAt?: number
+  /** Delay from the last quota refusal to the next clean answer. */
+  recoveryMs?: number
 }
 
 export type RequestLogEntry = {
@@ -96,6 +122,8 @@ export type RequestLogDetail = {
   readonly providerID?: string
   readonly modelID?: string
   readonly tokens?: number
+  readonly outcome?: "success" | "limit"
+  readonly recoveryMs?: number
 }
 
 export type Installing = {
@@ -127,6 +155,12 @@ export type EgressSnapshot = {
   readonly installing?: Installing
   readonly warp?: WarpEndpoint
   readonly tor?: TorEndpoint
+  readonly proxy?: ProxyEndpoint
+  /** Auto-rotate cooldown diagnostics (unix ms until a rotation is allowed). */
+  readonly cooldownUntil?: number
+  readonly cooldownMode?: string
+  /** Persisted identity generation for the current exit (0/undefined before a limit). */
+  readonly identityGeneration?: number
 }
 
 export type PublicEgressState = {
@@ -145,6 +179,9 @@ export type PublicEgressState = {
   readonly requestLog?: readonly RequestLogEntry[]
   readonly ipUsage?: readonly IpUsageEntry[]
   readonly installing?: Installing
+  readonly cooldownUntil?: number
+  readonly cooldownMode?: string
+  readonly identityGeneration?: number
   readonly warp?: { readonly host: string; readonly httpPort?: number; readonly socksPort?: number; readonly ready: boolean }
   readonly tor?: {
     readonly host: string
@@ -153,6 +190,7 @@ export type PublicEgressState = {
     readonly controlPort?: number
     readonly ready: boolean
   }
+  readonly proxy?: { readonly host: string; readonly port?: number; readonly ready: boolean }
 }
 
 export class EgressNotReadyError extends Error {
@@ -169,7 +207,9 @@ export class EgressNotReadyError extends Error {
           ? "Tor"
           : snapshot.mode === "hybrid"
             ? "Hybrid (WARP/Tor)"
-            : "Egress"
+            : snapshot.mode === "proxy"
+              ? "Custom proxy"
+              : "Egress"
     const parts: string[] = []
     if (snapshot.step) parts.push(snapshot.step)
     if (snapshot.error && snapshot.error !== snapshot.step) parts.push(snapshot.error)
@@ -224,7 +264,10 @@ export function setEgressSnapshot(next: EgressSnapshot, notify = true): EgressSn
     snapshot.requestLog?.length !== next.requestLog?.length ||
     snapshot.requestLog?.[0]?.at !== next.requestLog?.[0]?.at ||
     snapshot.rotatedAt !== next.rotatedAt ||
-    snapshot.verifiedAt !== next.verifiedAt
+    snapshot.verifiedAt !== next.verifiedAt ||
+    snapshot.cooldownUntil !== next.cooldownUntil ||
+    snapshot.cooldownMode !== next.cooldownMode ||
+    snapshot.identityGeneration !== next.identityGeneration
   snapshot = next
   if (changed) writeDiag(stateLine(next))
   if (notify) {
@@ -303,7 +346,7 @@ export function markEgressRequest(
     ...(detail.modelID !== undefined ? { modelID: detail.modelID } : {}),
     ...(snapshot.exitIp ? { ip: snapshot.exitIp } : {}),
   }
-  const ipUsage = snapshot.exitIp ? updateUsage(snapshot.ipUsage, snapshot.exitIp, detail.tokens, now) : snapshot.ipUsage
+  const ipUsage = snapshot.exitIp ? updateUsage(snapshot.ipUsage, snapshot.exitIp, detail, now) : snapshot.ipUsage
   return setEgressSnapshot({
     ...snapshot,
     phase: "active",
@@ -323,22 +366,73 @@ export function markEgressRequest(
   })
 }
 
+function applyUsageOutcome(entry: IpUsageEntry, detail: Pick<RequestLogDetail, "outcome" | "recoveryMs">, now: number): void {
+  if (detail.outcome === "success") {
+    const priorLimit = entry.lastLimitAt
+    const priorSuccess = entry.lastSuccessAt
+    entry.successes = (entry.successes ?? 0) + 1
+    entry.lastSuccessAt = now
+    if (priorLimit !== undefined && (priorSuccess === undefined || priorLimit >= priorSuccess)) {
+      entry.recoveredAt = now
+      const recovered = detail.recoveryMs ?? now - priorLimit
+      if (Number.isFinite(recovered) && recovered >= 0) entry.recoveryMs = Math.floor(recovered)
+    }
+  } else if (detail.outcome === "limit") {
+    entry.limits = (entry.limits ?? 0) + 1
+    entry.lastLimitAt = now
+  }
+}
+
 function updateUsage(
   current: readonly IpUsageEntry[] | undefined,
   ip: string,
-  tokens: number | undefined,
+  detail: Pick<RequestLogDetail, "tokens" | "outcome" | "recoveryMs">,
   now: number,
 ): IpUsageEntry[] {
   const list = [...(current ?? [])]
   const existing = list.find((item) => item.ip === ip)
   if (existing) {
     existing.requests += 1
-    if (tokens) existing.tokens += Math.max(0, Math.floor(tokens))
+    if (detail.tokens) existing.tokens += Math.max(0, Math.floor(detail.tokens))
     existing.lastAt = now
+    applyUsageOutcome(existing, detail, now)
   } else {
-    list.unshift({ ip, requests: 1, tokens: tokens ? Math.max(0, Math.floor(tokens)) : 0, firstAt: now, lastAt: now })
+    const entry: IpUsageEntry = {
+      ip,
+      requests: 1,
+      tokens: detail.tokens ? Math.max(0, Math.floor(detail.tokens)) : 0,
+      firstAt: now,
+      lastAt: now,
+    }
+    applyUsageOutcome(entry, detail, now)
+    list.unshift(entry)
   }
   return list.slice(0, 50)
+}
+
+/** Update only outcome counters (success/limit/recovery) for an exit in the live snapshot. */
+export function markIpOutcome(
+  ip: string | undefined | null,
+  outcome: "success" | "limit",
+  recoveryMs?: number,
+  now = Date.now(),
+): EgressSnapshot {
+  const target = canonicalEgressIdentity(ip) || (typeof ip === "string" ? ip.trim() : "")
+  if (!target) return snapshot
+  const list = [...(snapshot.ipUsage ?? [])]
+  let entry = list.find((item) => (canonicalEgressIdentity(item.ip) || item.ip) === target)
+  if (entry) {
+    entry = { ...entry }
+    applyUsageOutcome(entry, { outcome, ...(recoveryMs !== undefined ? { recoveryMs } : {}) }, now)
+    entry.lastAt = Math.max(entry.lastAt, now)
+    const index = list.findIndex((item) => (canonicalEgressIdentity(item.ip) || item.ip) === target)
+    list[index] = entry
+  } else {
+    entry = { ip: target, requests: 0, tokens: 0, firstAt: now, lastAt: now }
+    applyUsageOutcome(entry, { outcome, ...(recoveryMs !== undefined ? { recoveryMs } : {}) }, now)
+    list.unshift(entry)
+  }
+  return updateEgressSnapshot({ ...snapshot, ipUsage: list.slice(0, 50) }, false)
 }
 
 /** Append one rotation record to `lastRotation` and the bounded history ring. */
@@ -382,11 +476,14 @@ export type EgressClientDescriptor = {
     readonly httpPort?: number
     readonly controlPort?: number
   }
+  readonly proxy?: { readonly httpUrl: string }
   readonly lastRequest?: LastRequest
 }
 
 export function clientDescriptor(value: EgressSnapshot = snapshot): EgressClientDescriptor {
   const ready = (value.phase === "ready" || value.phase === "active") && value.mode !== "direct"
+  // `proxy` is a user-configured exit (HTTP/SOCKS); its loopback bridge URL is
+  // still only handed to authenticated loopback clients like WARP/Tor.
   return {
     mode: value.mode,
     phase: value.phase,
@@ -412,6 +509,7 @@ export function clientDescriptor(value: EgressSnapshot = snapshot): EgressClient
             controlPort: value.tor.controlPort,
           }
         : undefined,
+    proxy: value.proxy && value.mode === "proxy" ? { httpUrl: value.proxy.httpUrl } : undefined,
   }
 }
 
@@ -599,6 +697,7 @@ export function publicEgressState(value: EgressSnapshot = snapshot): PublicEgres
   const warp = parseProxyUrl(value.warp?.httpUrl) ?? parseProxyUrl(value.warp?.socksUrl)
   const torHttp = parseProxyUrl(value.tor?.httpUrl)
   const torSocks = parseProxyUrl(value.tor?.socksUrl)
+  const proxy = parseProxyUrl(value.proxy?.httpUrl)
   return {
     mode: value.mode,
     phase: value.phase,
@@ -615,6 +714,9 @@ export function publicEgressState(value: EgressSnapshot = snapshot): PublicEgres
     requestLog: value.requestLog,
     ipUsage: value.ipUsage,
     installing: value.installing,
+    ...(value.cooldownUntil !== undefined ? { cooldownUntil: value.cooldownUntil } : {}),
+    ...(value.cooldownMode !== undefined ? { cooldownMode: value.cooldownMode } : {}),
+    ...(value.identityGeneration !== undefined ? { identityGeneration: value.identityGeneration } : {}),
     warp: value.warp
       ? {
           host: warp?.host ?? "127.0.0.1",
@@ -629,6 +731,13 @@ export function publicEgressState(value: EgressSnapshot = snapshot): PublicEgres
           socksPort: torSocks?.port,
           httpPort: torHttp?.port,
           controlPort: value.tor.controlPort,
+          ready: value.phase === "ready" || value.phase === "active",
+        }
+      : undefined,
+    proxy: value.proxy
+      ? {
+          host: proxy?.host ?? "127.0.0.1",
+          port: proxy?.port,
           ready: value.phase === "ready" || value.phase === "active",
         }
       : undefined,
@@ -731,6 +840,30 @@ export function recordTunnelOutcome(
     entry.ewmaLatencyMs =
       entry.ewmaLatencyMs === undefined ? outcome.durationMs : entry.ewmaLatencyMs * 0.7 + outcome.durationMs * 0.3
   }
+  tunnelMetrics.set(key, entry)
+}
+
+/** Block one hybrid tunnel for a host for a bounded cooldown (e.g. a gateway limit). */
+export function blockHybridTunnel(
+  tunnel: TunnelKind,
+  host: string,
+  durationMs: number,
+  now: number = Date.now(),
+): void {
+  const key = metricKey(tunnel, host)
+  const entry = tunnelMetrics.get(key) ?? { blockedUntil: 0, failures: 0 }
+  const duration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0
+  entry.blockedUntil = Math.max(entry.blockedUntil, now + duration)
+  tunnelMetrics.set(key, entry)
+}
+
+/** Clear a previously set hybrid tunnel block for one host. */
+export function clearHybridTunnelBlock(tunnel: TunnelKind, host: string): void {
+  const key = metricKey(tunnel, host)
+  const entry = tunnelMetrics.get(key)
+  if (!entry) return
+  entry.blockedUntil = 0
+  entry.failures = 0
   tunnelMetrics.set(key, entry)
 }
 

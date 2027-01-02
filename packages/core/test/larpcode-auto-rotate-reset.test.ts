@@ -41,6 +41,8 @@ const sessions = new Map<string, { parentID?: string }>()
 let activeSessions = new Set<string>()
 const syntheticCalls: Array<{ sessionID: string; text: string }> = []
 const syntheticMetadata: Array<Record<string, unknown> | undefined> = []
+const goalCommands: Array<{ sessionID: string; name: string; text: string }> = []
+let goalCommandFails = false
 let promptFailures = new Set<string>()
 let promptHook: ((sessionID: string, text: string) => Promise<void> | undefined) | undefined
 const dbRuns: string[] = []
@@ -152,6 +154,11 @@ const fakeContext = {
         return Effect.succeed({})
       }
       return Effect.succeed({})
+    },
+    command: (input: { sessionID: string; name: string; text: string }) => {
+      goalCommands.push({ sessionID: String(input.sessionID), name: input.name, text: input.text })
+      if (goalCommandFails) return Effect.fail(new Error("No paused goal to resume."))
+      return Effect.succeed(undefined)
     },
     synthetic: (input: { sessionID: string; text: string; metadata?: Record<string, unknown> }) => {
       const sessionID = String(input.sessionID)
@@ -360,6 +367,8 @@ beforeEach(async () => {
   activeSessions = new Set()
   syntheticCalls.length = 0
   syntheticMetadata.length = 0
+  goalCommands.length = 0
+  goalCommandFails = false
   promptFailures = new Set()
   promptHook = undefined
   dbRuns.length = 0
@@ -845,6 +854,117 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(syntheticCalls).toHaveLength(0)
     expect(history.isBurnedIp("203.0.113.9")).toBe(false)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
+  })
+
+  test("clean peer responses resume the limited chat on the same IP without rotating", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    sessions.set("ses_peer1", {})
+    sessions.set("ses_peer2", {})
+    sessions.set("ses_peer3", {})
+
+    await runResponse("https://opencode.ai/v1/messages", 200, '{"ok":true}', "ses_peer1")
+    await runResponse("https://opencode.ai/v1/messages", 200, '{"ok":true}', "ses_peer2")
+    await runResponse("https://opencode.ai/v1/messages", 200, '{"ok":true}', "ses_peer3")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "peer-resumed prompt")
+
+    expect(rotateWarpCalls).toBe(0)
+    expect(history.burnedIps()).toHaveLength(0)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+  })
+
+  test("repeated barren same-IP peer resumes escalate to rotation", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    sessions.set("ses_peer", {})
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, peerBarrenThreshold: 2 },
+    })
+
+    for (let index = 0; index < 3; index++) {
+      await runResponse("https://opencode.ai/v1/messages", 200, '{"ok":true}', "ses_peer")
+      await runResponse("https://opencode.ai/v1/messages", 200, '{"ok":true}', "ses_peer")
+      await runResponse("https://opencode.ai/v1/messages", 200, '{"ok":true}', "ses_peer")
+      await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+      await waitFor(() => syntheticCalls.length === index + 1, `resume ${index + 1}`)
+    }
+    await sleep(40)
+
+    expect(rotateWarpCalls).toBe(1)
+    expect(history.isBurnedIp("203.0.113.5")).toBe(true)
+    expect(state.getEgressSnapshot().exitIp).toBe("203.0.113.9")
+  })
+
+  test("explicit user Stop opens a quiet window that ignores late limit events", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._noteUserStopForTests("ses_chat")
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await sleep(80)
+
+    expect(syntheticCalls).toHaveLength(0)
+    expect(rotateWarpCalls).toBe(0)
+    expect(history.burnedIps()).toHaveLength(0)
+  })
+
+  test("resumes a goal paused by the free limit through goal resume", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    const list = sessionMessages.get("ses_chat") ?? []
+    list.push({
+      id: "msg_goal_1",
+      type: "synthetic",
+      text: "goal kickoff",
+      metadata: { source: "goal", goalID: "goal-1" },
+      time: { created: Date.now() },
+    })
+    list.push({
+      id: "msg_limit_1",
+      type: "assistant",
+      status: "error",
+      error: { type: "provider.free-limit", message: "Free usage limit reached." },
+      time: { created: Date.now() },
+    })
+    sessionMessages.set("ses_chat", list)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => goalCommands.length === 1, "goal resume")
+    await sleep(40)
+
+    expect(goalCommands).toEqual([{ sessionID: "ses_chat", name: "goal", text: "resume" }])
+    expect(syntheticCalls).toHaveLength(0)
+  })
+
+  test("goal resume failure falls back to a synthetic continue", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    goalCommandFails = true
+    const list = sessionMessages.get("ses_chat") ?? []
+    list.push({
+      id: "msg_goal_1",
+      type: "synthetic",
+      text: "goal kickoff",
+      metadata: { source: "goal", goalID: "goal-1" },
+      time: { created: Date.now() },
+    })
+    list.push({
+      id: "msg_limit_1",
+      type: "assistant",
+      status: "error",
+      error: { type: "provider.free-limit", message: "Free usage limit reached." },
+      time: { created: Date.now() },
+    })
+    sessionMessages.set("ses_chat", list)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "fallback continue")
+    await sleep(40)
+
+    expect(goalCommands).toHaveLength(1)
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
   })
 
   test("autoReset=false leaves the auto path off", async () => {

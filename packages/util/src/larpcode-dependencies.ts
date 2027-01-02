@@ -501,7 +501,7 @@ export function isFile(file: string): boolean {
   }
 }
 
-export type DependencyMode = "direct" | "warp" | "tor" | "hybrid" | "unknown"
+export type DependencyMode = "direct" | "warp" | "tor" | "hybrid" | "proxy" | "unknown"
 
 export type DependencyFailureInput = {
   readonly mode?: string
@@ -563,7 +563,13 @@ export function isDependencyFailure(
 }
 
 function modeFromFailure(input: DependencyFailureInput, error: string): DependencyMode {
-  if (input.mode === "direct" || input.mode === "warp" || input.mode === "tor" || input.mode === "hybrid")
+  if (
+    input.mode === "direct" ||
+    input.mode === "warp" ||
+    input.mode === "tor" ||
+    input.mode === "hybrid" ||
+    input.mode === "proxy"
+  )
     return input.mode
   const text = `${input.step ?? ""} ${error}`.toLowerCase()
   if (text.includes("install-tor") || /\btor\b/.test(text)) return "tor"

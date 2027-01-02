@@ -3,6 +3,7 @@ import { Effect } from "effect"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { gunzipSync, gzipSync } from "node:zlib"
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-egress-identity-test-"))
 const savedXdg = process.env.XDG_DATA_HOME
@@ -276,6 +277,50 @@ describe("egress identity plugin", () => {
       await plugin.run("http.response", responseEvent(200, "ok"))
     }
     expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5\u0000g1")
+  })
+
+  test("keeps cache keys bounded/stable within an epoch and rewrites gzip bodies and win32 env paths", async () => {
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 100 })
+    const plugin = await install()
+    const send = async (key: string) => {
+      const request = new Request("https://opencode.ai/v1/chat", {
+        method: "POST",
+        headers: { "content-type": "application/json", "content-encoding": "gzip" },
+        body: gzipSync(
+          JSON.stringify({
+            messages: [{ role: "user", content: key }],
+            prompt_cache_key: key,
+          }),
+        ),
+      })
+      const event = {
+        sessionID: "ses_parent",
+        request,
+        model: { providerID: "opencode", modelID: "deepseek-v4.1-flash-free" },
+      }
+      await plugin.run("http.request", event)
+      const rewritten = event.request as Request
+      const bytes = new Uint8Array(await rewritten.arrayBuffer())
+      const body = JSON.parse(gunzipSync(bytes).toString("utf8")) as Record<string, unknown>
+      return body.prompt_cache_key as string
+    }
+    const key = "ses_rawcache12345"
+    const first = await send(key)
+    expect(first).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
+    expect(first.length).toBeLessThanOrEqual(64)
+    expect(first).not.toBe(key)
+    expect(await send(key)).toBe(first)
+
+    // A new exit epoch starts a new cache key.
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.9", rotatedAt: 200 })
+    expect(await send(key)).not.toBe(first)
+
+    const env = "<env>\nWorking directory: C:\\Users\\Test\\Project\nPlatform: win32\n</env>"
+    const firstPath = LarpcodeEgressIdentityPlugin.rewriteWin32EnvPaths(env, "abc", "ip", 0, "ses_x")
+    expect(firstPath.toLowerCase()).toContain("working directory: c:\\users\\test\\project")
+    expect(firstPath).not.toBe(env)
+    expect(LarpcodeEgressIdentityPlugin.rewriteWin32EnvPaths(env, "abc", "ip", 0, "ses_x")).toBe(firstPath)
+    expect(LarpcodeEgressIdentityPlugin.rewriteWin32EnvPaths(env, "abc", "ip", 1, "ses_x")).not.toBe(firstPath)
   })
 
   test("rewrites WebSocket handshake headers and respects the enable/provider gates", async () => {

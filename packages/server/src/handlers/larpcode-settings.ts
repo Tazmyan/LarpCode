@@ -76,6 +76,7 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
           "egressIdentity",
           "fingerprintRotation",
           "goFallback",
+          "chainProxiesViaWarp",
         ] as const) {
           if (!(key in input)) continue
           if (typeof input[key] !== "boolean")
@@ -121,13 +122,50 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
             input.egress !== "direct" &&
             input.egress !== "warp" &&
             input.egress !== "tor" &&
-            input.egress !== "hybrid"
+            input.egress !== "hybrid" &&
+            input.egress !== "proxy"
           )
             return HttpServerResponse.jsonUnsafe(
-              { ok: false, error: "egress must be direct, warp, tor, or hybrid" },
+              { ok: false, error: "egress must be direct, warp, tor, hybrid, or proxy" },
               { status: 400 },
             )
           patch.egress = input.egress
+        }
+        if ("rotateUrl" in input) {
+          if (typeof input.rotateUrl !== "string")
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "rotateUrl must be a string" },
+              { status: 400 },
+            )
+          const trimmed = input.rotateUrl.trim()
+          if (!LarpcodeSettings.validRotateUrl(trimmed))
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "rotateUrl must be empty or an http(s) URL" },
+              { status: 400 },
+            )
+          patch.rotateUrl = trimmed
+        }
+        if ("customProxies" in input) {
+          if (!Array.isArray(input.customProxies) || input.customProxies.some((item) => typeof item !== "string"))
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "customProxies must be an array of proxy URLs" },
+              { status: 400 },
+            )
+          const normalized = LarpcodeSettings.normalizeCustomProxies(input.customProxies as string[])
+          if (normalized.errors.length > 0)
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: `invalid customProxies: ${normalized.errors[0]}` },
+              { status: 400 },
+            )
+          patch.customProxies = normalized.proxies
+        }
+        if ("chainProxiesViaWarp" in input) {
+          if (typeof input.chainProxiesViaWarp !== "boolean")
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "chainProxiesViaWarp must be a boolean" },
+              { status: 400 },
+            )
+          patch.chainProxiesViaWarp = input.chainProxiesViaWarp
         }
         if ("torBridges" in input) {
           if (!Array.isArray(input.torBridges) || input.torBridges.some((item) => typeof item !== "string"))
@@ -231,6 +269,17 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
             patch.torBridges.some((line, index) => line !== before.torBridges[index]))
         const restartTor =
           bridgesChanged && (currentMode === "tor" || (currentMode === "direct" && after.egress === "tor"))
+        const proxiesChanged =
+          (patch.customProxies !== undefined &&
+            (patch.customProxies.length !== before.customProxies.length ||
+              patch.customProxies.some((entry, index) => entry !== before.customProxies[index]))) ||
+          (patch.rotateUrl !== undefined && patch.rotateUrl !== before.rotateUrl) ||
+          (patch.chainProxiesViaWarp !== undefined && patch.chainProxiesViaWarp !== before.chainProxiesViaWarp)
+        const restartProxy =
+          currentMode === "proxy" &&
+          patch.egress === undefined &&
+          patch.forceTor === undefined &&
+          proxiesChanged
         const applied =
           patch.egress !== undefined || patch.forceTor !== undefined
             ? yield* Effect.promise(() =>
@@ -240,7 +289,9 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
               ? yield* Effect.promise(() => applyEgressMode("warp", { force: true }))
               : restartTor
                 ? yield* Effect.promise(() => applyEgressMode("tor", { force: true }))
-                : undefined
+                : restartProxy
+                  ? yield* Effect.promise(() => applyEgressMode("proxy", { force: true }))
+                  : undefined
 
         const response = payload()
         if (!applied) return HttpServerResponse.jsonUnsafe(response)
