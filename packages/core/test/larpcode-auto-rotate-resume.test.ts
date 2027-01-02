@@ -1705,34 +1705,35 @@ describe("auto-rotate resume after rotation", () => {
     await waitFor(() => rotateCalls === 2, "fresh address rotate")
   })
 
-  test("the legacy pool probe is opt-in through LARPCODE_AUTO_ROTATE_PROBE=1", async () => {
+  const probeTiming = {
+    rotationSpacingMs: 0,
+    turnWaitChunkMs: 1,
+    minRetryMs: 1,
+    attemptPauseMs: 1,
+    probePollMs: 1,
+    probeMaxPolls: 5,
+    probeRetryDelayMs: 1,
+    probeSettleMs: 1,
+    probeDeleteRetryMs: 1,
+    retryWaitMs: 10,
+    retryWaitChunkMs: 1,
+    readinessWaitMs: 50,
+    readinessPollMs: 1,
+    shortResetMarginMs: 1,
+    waiterWaitMs: 1_000,
+  } as const
+
+  test("the pool probe is on by default for rotated addresses", async () => {
     process.env.LARPCODE_EGRESS = "warp"
-    process.env.LARPCODE_AUTO_ROTATE_PROBE = "1"
     state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
     configure({
-      timing: {
-        rotationSpacingMs: 0,
-        turnWaitChunkMs: 1,
-        minRetryMs: 1,
-        attemptPauseMs: 1,
-        probePollMs: 1,
-        probeMaxPolls: 5,
-        probeRetryDelayMs: 1,
-        probeSettleMs: 1,
-        probeDeleteRetryMs: 1,
-        retryWaitMs: 10,
-        retryWaitChunkMs: 1,
-        readinessWaitMs: 50,
-        readinessPollMs: 1,
-        shortResetMarginMs: 1,
-        waiterWaitMs: 1_000,
-      },
+      timing: probeTiming,
       rotate: async () => rotated({ ip_after: "203.0.113.6" }),
     })
     probeOutcomes = [pongMessages]
 
-    await runResponse("ses_legacy_probe")
-    const event = retryEvent("ses_legacy_probe")
+    await runResponse("ses_default_probe")
+    const event = retryEvent("ses_default_probe")
     await runRetry(event)
 
     expect(event.decision).toEqual({ retry: true, delay: 250 })
@@ -1741,31 +1742,16 @@ describe("auto-rotate resume after rotation", () => {
     expect(calls.prompt[0].text).toBe(plugin.PROBE_PROMPT)
   })
 
-  test("the pool probe defaults to off without an explicit opt-in", async () => {
+  test("the pool probe can be opted out through LARPCODE_AUTO_ROTATE_PROBE=0", async () => {
     process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_AUTO_ROTATE_PROBE = "0"
     state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
     configure({
-      timing: {
-        rotationSpacingMs: 0,
-        turnWaitChunkMs: 1,
-        minRetryMs: 1,
-        attemptPauseMs: 1,
-        probePollMs: 1,
-        probeMaxPolls: 5,
-        probeRetryDelayMs: 1,
-        probeSettleMs: 1,
-        probeDeleteRetryMs: 1,
-        retryWaitMs: 10,
-        retryWaitChunkMs: 1,
-        readinessWaitMs: 50,
-        readinessPollMs: 1,
-        shortResetMarginMs: 1,
-        waiterWaitMs: 1_000,
-      },
+      timing: probeTiming,
       rotate: async () => rotated({ ip_after: "203.0.113.6" }),
     })
-    await runResponse("ses_no_probe_default")
-    const event = retryEvent("ses_no_probe_default")
+    await runResponse("ses_no_probe_opt_out")
+    const event = retryEvent("ses_no_probe_opt_out")
     await runRetry(event)
     expect(event.decision).toEqual({ retry: true, delay: 250 })
     expect(calls.create).toHaveLength(0)

@@ -942,8 +942,10 @@ export function clearHybridTunnelBlock(tunnel: TunnelKind, host: string): void {
 
 /**
  * Fail over away from a spent hybrid tunnel: block it for a bounded cooldown
- * and lift cooldowns on the other available tunnels so the next route can be
- * used. Returns the tunnel that should serve next.
+ * and choose the next available tunnel that is not already cooling down. Only
+ * when every other available tunnel is cooling down does it lift the earliest
+ * cooldown so the routes cycle instead of ping-ponging between two of them.
+ * Returns the tunnel that should serve next.
  */
 export function failoverHybridTunnel(
   spent: TunnelKind,
@@ -958,12 +960,21 @@ export function failoverHybridTunnel(
     clearHybridTunnelBlock(other, host)
     return other
   }
-  for (const tunnel of HYBRID_TUNNEL_ORDER) {
-    if (tunnel === spent || !available[tunnel]) continue
-    clearHybridTunnelBlock(tunnel, host)
+  const ready = HYBRID_TUNNEL_ORDER.filter((tunnel) => tunnel !== spent && available[tunnel])
+  const unblocked = ready.find((tunnel) => !hybridTunnelBlocked(tunnel, host, now))
+  if (unblocked) return unblocked
+  if (ready.length > 0) {
+    const next = [...ready].sort((a, b) => {
+      const aUntil = tunnelMetrics.get(metricKey(a, host))?.blockedUntil ?? 0
+      const bUntil = tunnelMetrics.get(metricKey(b, host))?.blockedUntil ?? 0
+      return aUntil - bUntil || HYBRID_TUNNEL_ORDER.indexOf(a) - HYBRID_TUNNEL_ORDER.indexOf(b)
+    })[0]!
+    clearHybridTunnelBlock(next, host)
+    return next
   }
-  const next = HYBRID_TUNNEL_ORDER.find((tunnel) => tunnel !== spent && available[tunnel])
-  return next ?? (spent === "warp" ? "tor" : "warp")
+  const fallback: TunnelKind = spent === "warp" ? "tor" : "warp"
+  clearHybridTunnelBlock(fallback, host)
+  return fallback
 }
 
 /** Whether a hybrid tunnel is currently blocked for one host. */

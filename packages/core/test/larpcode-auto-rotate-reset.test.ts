@@ -16,6 +16,7 @@ const envKeys = [
   "LARPCODE_AUTO_CONTINUE",
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
+  "LARPCODE_AUTO_ROTATE_PROBE",
   "LARPCODE_RESUME_AFTER_ROTATION",
   "NO_PROXY",
   "no_proxy",
@@ -333,6 +334,92 @@ async function hybridReady(warpIps: string[], torIps: string[]) {
         ip_before: options?.ipBefore ?? "198.51.100.8",
         ip_after: ip,
         steps: ["new identity"],
+      }
+    },
+  })
+  const applied = await service.applyEgressMode("hybrid")
+  expect(applied).toMatchObject({ ok: true, state: { phase: "ready" } })
+  return calls
+}
+
+async function hybridAllReady() {
+  process.env.LARPCODE_EGRESS = "hybrid"
+  process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+  const calls = { warp: [] as string[], tor: [] as string[], psiphon: [] as string[], lantern: [] as string[] }
+  const warpInitial = { ...rotatedTunnel, exitIp: "203.0.113.5" }
+  const psiphonInitial = {
+    dir: root,
+    configPath: path.join(root, "hybrid-psiphon", "config.json"),
+    pidFile: path.join(root, "hybrid-psiphon", "psiphon.pid"),
+    logPath: path.join(root, "hybrid-psiphon", "psiphon.log"),
+    httpPort: 46001,
+    httpUrl: "http://127.0.0.1:46001",
+    exitIp: "192.0.2.10",
+    region: "US",
+  }
+  const lanternInitial = {
+    dir: root,
+    configPath: path.join(root, "hybrid-lantern"),
+    pidFile: path.join(root, "hybrid-lantern", "lantern.pid"),
+    logPath: path.join(root, "hybrid-lantern", "lantern.log"),
+    httpPort: 46003,
+    socksPort: 46002,
+    httpUrl: "http://127.0.0.1:46003",
+    socksUrl: "socks5://127.0.0.1:46002",
+    exitIp: "192.0.2.20",
+    server: "us-1",
+  }
+  service._resetEgressServiceForTests({
+    stopWarp: async () => {},
+    stopMasque: async () => {},
+    stopTor: async () => {},
+    stopPsiphon: async () => {},
+    stopLantern: async () => {},
+    setupWarp: async () => ({ ok: true as const, tunnel: warpInitial }),
+    setupTor: async () => ({ ok: true as const, tunnel: hybridTorTunnel }),
+    setupPsiphon: async () => ({ ok: true as const, tunnel: psiphonInitial }),
+    setupLantern: async () => ({ ok: true as const, tunnel: lanternInitial }),
+    rotateWarp: async (options: any) => {
+      const ip = `203.0.113.${50 + calls.warp.length}`
+      calls.warp.push(ip)
+      return {
+        status: "rotated" as const,
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...warpInitial, exitIp: ip },
+      }
+    },
+    rotateTor: async (options: any) => {
+      const ip = `198.51.100.${20 + calls.tor.length}`
+      calls.tor.push(ip)
+      return {
+        status: "rotated" as const,
+        ip_before: options?.ipBefore ?? "198.51.100.8",
+        ip_after: ip,
+        steps: ["new identity"],
+      }
+    },
+    rotatePsiphon: async (options: any) => {
+      const ip = `192.0.2.${30 + calls.psiphon.length}`
+      calls.psiphon.push(ip)
+      return {
+        status: "rotated" as const,
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["new psiphon region"],
+        tunnel: { ...psiphonInitial, exitIp: ip },
+      }
+    },
+    rotateLantern: async (options: any) => {
+      const ip = `192.0.2.${80 + calls.lantern.length}`
+      calls.lantern.push(ip)
+      return {
+        status: "rotated" as const,
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["new lantern exit"],
+        tunnel: { ...lanternInitial, exitIp: ip },
       }
     },
   })
@@ -743,6 +830,59 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     )
   })
 
+  test("auto-reset probes the rotated exit by default and keeps rotating until an address answers", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    const { probeMode: _optOut, ...fastWithoutProbe } = FAST_RESET
+    plugin._resetAutoRotateForTests({ timing: fastWithoutProbe })
+    await registerPlugin()
+    probeReplies = ["limit", "unknown", "ok"]
+    const ips = ["203.0.113.9", "203.0.113.10", "203.0.113.11"]
+    rotateWarpOverride = async (options: any) => {
+      const ip = ips[rotateWarpCalls - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "prompt only after the probed exit answers ok")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(3)
+    expect(probeCreated).toHaveLength(1)
+    expect(history.isBurnedIp("203.0.113.9")).toBe(true)
+    expect(history.isBurnedIp("203.0.113.10")).toBe(false)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+  })
+
+  test("LARPCODE_AUTO_ROTATE_PROBE=0 opts out of probing in auto-reset", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    process.env.LARPCODE_AUTO_ROTATE_PROBE = "0"
+    const { probeMode: _optOut, ...fastWithoutProbe } = FAST_RESET
+    plugin._resetAutoRotateForTests({
+      timing: fastWithoutProbe,
+      traceOverride: async () => ({ ok: true, ip: "203.0.113.9", warpOn: true }),
+    })
+    await registerPlugin()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after verified no-probe rotation")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(1)
+    expect(probeCreated).toEqual([])
+    expect(state.readDiagTail(200).lines.join("\n")).toContain(
+      "[auto-reset] verified mode=warp ip=203.0.113.9 serving=warp",
+    )
+  })
+
   test("Hybrid fails over from a spent Tor exit to a fresh WARP exit and reports the serving route", async () => {
     sessions.set("ses_chat", {})
     const calls = await hybridReady(["203.0.113.50", "203.0.113.51"], ["198.51.100.20", "198.51.100.21"])
@@ -770,6 +910,36 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(probeCreated).toHaveLength(1)
     const log = state.readDiagTail(400).lines.join("\n")
     expect(log).toContain("[auto-reset] failover from=tor to=warp reason=route-spent")
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+  })
+
+  test("Hybrid probes across every live tunnel until one exit answers ok", async () => {
+    sessions.set("ses_chat", {})
+    const calls = await hybridAllReady()
+    // The refused request left WARP cooling down for opencode.ai, so recovery
+    // starts with the other routes and cycles through all of them.
+    state.markEgressRequest("warp", "opencode.ai", "selected", { status: 429 })
+    probeReplies = ["limit", "limit", "limit", "limit", "limit", "limit", "ok"]
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoRotateMaxAttempts: 10 } })
+    await registerPlugin()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after all four tunnels were probed")
+    await sleep(20)
+
+    expect(calls.psiphon.length).toBeGreaterThan(0)
+    expect(calls.lantern.length).toBeGreaterThan(0)
+    expect(calls.tor.length).toBeGreaterThan(0)
+    expect(calls.warp).toHaveLength(1)
+    expect(probeCreated).toHaveLength(1)
+    const finalIp = calls.warp[0]!
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: finalIp,
+      warp: { exitIp: finalIp },
+    })
+    expect(history.isBurnedIp(finalIp)).toBe(false)
     expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
   })
 

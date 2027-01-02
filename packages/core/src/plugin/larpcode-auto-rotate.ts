@@ -58,7 +58,8 @@ import { clearLocalLimitState } from "../larpcode-limit-state.js"
 //
 // After a rotation, a normal archived OpenCode chat (reused up to 40 messages
 // per UTC day, with the same model/agent/tools as the stopped chat) tests the
-// new address. The verdict comes from the stored assistant message:
+// new address (opt out with LARPCODE_AUTO_ROTATE_PROBE=0). The verdict comes
+// from the stored assistant message:
 //   - answer content or output tokens -> the address works;
 //   - `provider.free-limit` -> the address is spent (and its back-at time is
 //     recorded; two different addresses reporting the same back-at time mean
@@ -125,7 +126,9 @@ export const RESUME_DELAY_MS = 250
 export const AUTO_WAVE_COOLDOWN_MS = 5_000
 export const AUTO_WINDOW_MS = 10 * 60_000
 export const AUTO_MAX_WAVES_PER_WINDOW = 120
-export const AUTO_ROTATE_MAX_ATTEMPTS = 5
+// Keep trying fresh exits across the available routes until one answers
+// instead of giving up after a handful of attempts.
+export const AUTO_ROTATE_MAX_ATTEMPTS = 15
 export const AUTO_ROTATE_RETRY_DELAY_MS = 1_000
 export const AUTO_SETTLE_WAIT_MS = 5_000
 export const AUTO_SETTLE_POLL_MS = 100
@@ -263,14 +266,20 @@ const DEFAULT_TIMING: AutoRotateTiming = {
   peerCleanWindowMs: PEER_CLEAN_WINDOW_MS,
   peerBarrenThreshold: PEER_BARREN_THRESHOLD,
   stopQuietMs: STOP_QUIET_MS,
-  probeMode: "none",
+  probeMode: "pool",
   ipCooldownMs: IP_COOLDOWN_MS,
   turnLatchMs: TURN_LATCH_MS,
 }
 
+// Verify every rotated address with a real probe request before treating
+// recovery as successful; otherwise a fresh-looking exit that still answers
+// "limit" immediately bounces the resumed chat back into the refusal loop.
+// LARPCODE_AUTO_ROTATE_PROBE=0 (or false/no/off/none) restores the cheap
+// readiness-only check.
 function defaultProbeMode(): ProbeMode {
   const value = process.env.LARPCODE_AUTO_ROTATE_PROBE?.trim().toLowerCase()
-  return value === "1" || value === "true" || value === "yes" || value === "on" ? "pool" : "none"
+  if (value === "0" || value === "false" || value === "no" || value === "off" || value === "none") return "none"
+  return "pool"
 }
 
 function defaultAutoCompactMinTokens(): number {
@@ -1598,9 +1607,9 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number, mode: RotationM
       continue
     }
     if (timing.probeMode === "none") {
-      // Default path: do not spend another anonymous request on a probe chat.
-      // Confirm the tunnel is ready and the exit identity changed, and let a
-      // WARP trace prove the new address before the refused chat is resumed.
+      // Opt-out path (LARPCODE_AUTO_ROTATE_PROBE=0): do not spend a probe chat
+      // request. Confirm the tunnel is ready and the exit identity changed, and
+      // let a WARP trace prove the new address before the refused chat is resumed.
       const verified = await verifyRotatedAddress(mode, outcome, seen, gen)
       if ((!verified.ok && verified.stopped === true) || gen !== state.generation) return stoppedWith(outcome, "stopped")
       if (verified.ok) {
@@ -2420,10 +2429,10 @@ async function autoResetRotateUntilClear(
       continue
     }
     if (timing.probeMode === "none") {
-      // Default path: verify readiness and the changed exit (plus the WARP
-      // trace for WARP/Hybrid-WARP) without spending a probe chat request.
-      // `seen` must not contain the candidate yet, or the trace check would
-      // reject the address it is verifying.
+      // Opt-out path (LARPCODE_AUTO_ROTATE_PROBE=0): verify readiness and the
+      // changed exit (plus the WARP trace for WARP/Hybrid-WARP) without spending
+      // a probe chat request. `seen` must not contain the candidate yet, or the
+      // trace check would reject the address it is verifying.
       const verified = await verifyRotatedAddress(mode, outcome, seen, gen, () => autoState.generation)
       if (gen !== autoState.generation || verified.stopped === true) {
         probe = "stopped"

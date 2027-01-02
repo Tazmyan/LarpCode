@@ -640,7 +640,7 @@ describe("hybrid dual WARP/Tor routing", () => {
     })
   })
 
-  test("failoverHybridTunnel uses the availability set and lifts other available tunnels", () => {
+  test("failoverHybridTunnel cycles unblocked tunnels before lifting cooling ones", () => {
     const now = 200_000
     blockHybridTunnel("psiphon", "opencode.ai", 60_000, now)
     const next = failoverHybridTunnel("warp", "opencode.ai", 60_000, now, {
@@ -649,9 +649,24 @@ describe("hybrid dual WARP/Tor routing", () => {
       lantern: false,
       tor: true,
     })
-    expect(next).toBe("psiphon")
+    expect(next).toBe("tor")
     expect(hybridTunnelBlocked("warp", "opencode.ai", now + 1)).toBe(true)
-    expect(hybridTunnelBlocked("psiphon", "opencode.ai", now + 1)).toBe(false)
+    expect(hybridTunnelBlocked("psiphon", "opencode.ai", now + 1)).toBe(true)
+    expect(hybridTunnelBlocked("tor", "opencode.ai", now + 1)).toBe(false)
+
+    // Once every other available tunnel is cooling down, lift the earliest one
+    // so failover keeps rotating across all routes instead of ping-ponging.
+    blockHybridTunnel("tor", "opencode.ai", 60_000, now + 2_000)
+    const afterAll = failoverHybridTunnel("lantern", "opencode.ai", 60_000, now + 3_000, {
+      warp: true,
+      psiphon: true,
+      lantern: true,
+      tor: true,
+    })
+    expect(afterAll).toBe("warp")
+    expect(hybridTunnelBlocked("warp", "opencode.ai", now + 3_001)).toBe(false)
+    expect(hybridTunnelBlocked("psiphon", "opencode.ai", now + 3_001)).toBe(true)
+
     // Legacy call without an availability set keeps the WARP <-> Tor swap.
     expect(failoverHybridTunnel("warp", "other.host", 60_000, now)).toBe("tor")
     expect(failoverHybridTunnel("tor", "other.host", 60_000, now)).toBe("warp")
