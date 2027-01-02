@@ -2506,6 +2506,15 @@ export type LarpcodeEgressUpdated = {
   data: { state: JsonValue }
 }
 
+export type LarpcodeLimitsCleared = {
+  id: EventID
+  created: number
+  metadata?: { [x: string]: any }
+  type: "larpcode.limits.cleared"
+  location?: LocationRef
+  data: { source: string }
+}
+
 export type VcsBranchUpdated = {
   id: EventID
   created: number
@@ -3589,6 +3598,7 @@ export type V2Event =
   | InstallationUpdated
   | InstallationUpdateAvailable
   | LarpcodeEgressUpdated
+  | LarpcodeLimitsCleared
   | VcsBranchUpdated
   | McpStatusChanged
   | McpResourcesChanged
@@ -5227,6 +5237,7 @@ export type EventSubscribeInput = {
         | "installation.updated"
         | "installation.update-available"
         | "larpcode.egress.updated"
+        | "larpcode.limits.cleared"
         | "vcs.branch.updated"
         | "mcp.status.changed"
         | "mcp.resources.changed"

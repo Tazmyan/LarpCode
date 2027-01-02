@@ -1,5 +1,7 @@
+import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
-import { Effect } from "effect"
+import { LarpcodeEvent } from "@opencode/schema/larpcode-event"
+import { Effect, Option } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { sql } from "drizzle-orm"
 import { appendFileSync, mkdirSync, statSync } from "node:fs"
@@ -101,6 +103,15 @@ export const larpcodePreflight = preflight
 
 export const LarpcodeResetLayer = HttpRouter.use((router) =>
   Effect.gen(function* () {
+    const bus = yield* Effect.serviceOption(Bus.Service)
+    const publishLimitsCleared = (source: string) =>
+      Option.match(bus, {
+        onNone: () => Effect.void,
+        onSome: (service) =>
+          service
+            .publish(LarpcodeEvent.LimitsCleared, { source })
+            .pipe(Effect.asVoid, Effect.catchCause(() => Effect.void)),
+      })
     // LarpCode: snapshot the live SQLite database to a self-contained .db
     // file under <data-dir>/session-backups/<timestamp>.db. One VACUUM INTO
     // call writes a complete copy (every table, every blob, every row) with
@@ -395,6 +406,7 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
               `json=${limitsCleared.json_keys} kv=${limitsCleared.kv_keys} ` +
               `drafts=${limitsCleared.draft_keys} files=${limitsCleared.files}`,
           )
+          yield* publishLimitsCleared("manual-reset")
           const egress = reset.egress
           diagWrite("[reset] usage counters and auto-rotate state cleared")
           if (egress) diagWrite(`[reset] rotate egress=${egress.mode}/${egress.status}`)
@@ -502,6 +514,8 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
             `json=${limitsCleared.json_keys} kv=${limitsCleared.kv_keys} ` +
             `drafts=${limitsCleared.draft_keys} files=${limitsCleared.files}`,
         )
+
+        yield* publishLimitsCleared("manual-reset")
 
         // Egress rotation last: it is the slow step (~10-30s on a cold Tor
         // start), and it must not prevent the local wipe from being reported.

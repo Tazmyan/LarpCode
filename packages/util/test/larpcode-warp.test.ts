@@ -600,7 +600,7 @@ describe("WARP same-registration key rotation", () => {
     return { fakeWireproxy, fakeWgcf }
   }
 
-  test("falls back to fresh registration when key rotation fails without stopping or mutating state", async () => {
+  test("registers fresh first and only falls back to key rotation when fresh fails, without stopping or mutating state", async () => {
     const owner = "owner-rekey-api-fail"
     const dir = path.join(larpcodeDataDir(), "egress", owner, "warp")
     fs.rmSync(dir, { recursive: true, force: true })
@@ -626,9 +626,11 @@ describe("WARP same-registration key rotation", () => {
     expect(outcome.status).toBe("failed")
     if (outcome.status !== "failed") throw new Error("expected failed outcome")
     expect(fetchCalls).toBe(1)
-    expect(outcome.steps).toContain("rotate wgcf device key")
+    const freshIndex = outcome.steps.indexOf("register fresh wgcf identity")
+    const rekeyIndex = outcome.steps.indexOf("rotate wgcf device key")
+    expect(freshIndex).toBeGreaterThanOrEqual(0)
+    expect(rekeyIndex).toBeGreaterThan(freshIndex)
     expect(outcome.steps.some((line) => line.includes("device key rotation failed step=key-rotate"))).toBe(true)
-    expect(outcome.steps).toContain("register fresh wgcf identity")
     expect(outcome.steps).not.toContain("stop current tunnel")
     expect(outcome.keptPrevious).toBeUndefined()
     expect(fs.readFileSync(path.join(dir, "wgcf-account.toml"), "utf8")).toBe(savedAccountToml)
@@ -1216,6 +1218,7 @@ describe("WARP blue/green rotation with supervised fake wgcf + wireproxy", () =>
       let fixedDuringCandidate: string | undefined
       let savedDuringCandidate: string | undefined
       let activeDuringCandidate: string | undefined
+      let keyRotateCalls = 0
       const probe = makeWarpProbe({
         owner,
         traceIp: (snapshot) => {
@@ -1238,9 +1241,14 @@ describe("WARP blue/green rotation with supervised fake wgcf + wireproxy", () =>
         maxEndpointAttempts: 1,
         readyTimeoutMs: 5_000,
         traceTimeoutMs: 250,
+        keyRotateFetch: (async () => {
+          keyRotateCalls += 1
+          return new Response("denied", { status: 403 })
+        }) as unknown as typeof fetch,
         log: (line) => logs.push(line),
       })
 
+      expect(keyRotateCalls).toBe(0)
       expect(outcome.status).toBe("rotated")
       if (outcome.status !== "rotated") throw new Error("expected rotated outcome")
       const candidate = probe.calls.find((call) => call.freshAlive)

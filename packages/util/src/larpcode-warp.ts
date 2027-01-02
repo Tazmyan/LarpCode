@@ -1728,92 +1728,13 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
   }
 
   try {
-    // First try Cloudflare's own in-place key rotation: like `warp-cli tunnel
-    // rotate-keys`, this enrolls a fresh device key on the existing registration
-    // and often yields a new /64 without spending a fresh registration (which
-    // also keeps working when registration is rate-limited).
-    const previousAccountText =
-      previous?.accountPath && existsSync(previous.accountPath)
-        ? readFileSync(previous.accountPath, "utf8")
-        : undefined
-    const canRekey = !!previousAccountText && parseWgcfAccount(previousAccountText) !== undefined
-    if (canRekey && LarpcodeSettings.resolved().warpUpstreamProxy) {
-      log("[warp] skipping in-place key rotation while warpUpstreamProxy is configured")
-    } else if (canRekey) {
-      let accountText = previousAccountText!
-      for (let attempt = 1; attempt <= MAX_IN_PLACE_KEY_ROTATIONS; attempt++) {
-        if (options.cancelled?.()) return cancelledOutcome(keptPrevious())
-        step(attempt === 1 ? "rotate wgcf device key" : `rotate wgcf device key attempt=${attempt}`)
-        const lock = await acquireRegistrationLock(dir)
-        if (!lock.ok) {
-          log(`[warp] registration lock busy during key rotation: ${lock.error}`)
-          step(`device key rotation skipped step=register error=${lock.error}`)
-          break
-        }
-        let rotated:
-          | { ok: true; accountText: string; privateKey: string; publicKey: string }
-          | Failure
-        try {
-          if (options.cancelled?.()) return cancelledOutcome(keptPrevious())
-          rotated = await rotateWgcfAccountKey(accountText, {
-            fetchImpl: options.keyRotateFetch,
-            cancelled: options.cancelled,
-            log,
-          })
-          if (rotated.ok) {
-            rmSync(rotatePaths.profilePath, { force: true })
-            writeFileSync(rotatePaths.accountPath, rotated.accountText, { encoding: "utf8", mode: 0o600 })
-          }
-        } catch (error) {
-          rotated = {
-            ok: false,
-            step: "key-rotate",
-            error: error instanceof Error ? error.message : String(error),
-          }
-        } finally {
-          lock.release()
-        }
-        if (!rotated.ok) {
-          if (rotated.step === "cancelled" || options.cancelled?.()) return cancelledOutcome(keptPrevious())
-          step(`device key rotation failed step=${rotated.step} error=${rotated.error}`)
-          break
-        }
-        rekeyed = true
-        accountText = rotated.accountText
-        const generated = await generateProfile(
-          wgcf,
-          rotatePaths.accountPath,
-          rotatePaths.profilePath,
-          log,
-          preferredEndpoint,
-          options.cancelled,
-        )
-        if (!generated.ok) {
-          if (generated.step === "cancelled" || options.cancelled?.()) return cancelledOutcome(keptPrevious())
-          step(`rotated profile generation failed step=${generated.step} error=${generated.error}`)
-          break
-        }
-        lastRotated = {
-          profileText: generated.profileText,
-          label: "rotated-key",
-          accountPath: rotatePaths.accountPath,
-        }
-        const rotatedResult = await runCandidate("rotated", lastRotated)
-        if (rotatedResult.ok) return await adoptCandidate("rotated", rotatedResult)
-        const rotatedStopped = await handleFailure("rotated", rotatedResult)
-        if (rotatedStopped) return rotatedStopped
-        // Another key rotation only makes sense when the identity itself was
-        // rejected; a network/config failure will not be fixed by a new key.
-        if (!isIdentityFailure(rotatedResult)) break
-      }
-    }
-
-    if (options.cancelled?.()) return cancelledOutcome(keptPrevious())
-
-    // Fresh registration remains as a fallback (and the primary path when no
-    // reusable account exists). Register BEFORE stopping the live tunnel or
-    // replacing the saved profile: a 429 or outage keeps the working tunnel
-    // alive instead of dropping WARP.
+    // Fresh registration is the primary path: a new WARP identity is what
+    // actually yields a new exit prefix, while re-enrolling a device key on
+    // the existing account often stays on the same /64 (and costs a fresh
+    // candidate attempt). Register BEFORE stopping the live tunnel or replacing
+    // the saved profile: a 429 or outage keeps the working tunnel alive
+    // instead of dropping WARP.
+    let freshRegistered = false
     skippedBackoff = options.skipFreshRegistration === true ? registrationBackoffRemaining(dir) : 0
     if (options.skipFreshRegistration === true) {
       step(
@@ -1831,49 +1752,133 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
         return cancelledOutcome(keptPrevious())
       }
       if (!fresh.ok) {
+        cleanupTempIdentity(dir, "fresh")
         step(`register failed step=${fresh.step} error=${fresh.error}`)
-        return {
-          status: "failed",
+        firstFailure ??= {
+          ok: false,
           step: fresh.step,
           error: fresh.error,
-          ip_before: ipBefore,
-          steps,
           ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
-          ...(keptPrevious() ? { keptPrevious: true } : {}),
         }
-      }
-
-      const freshResult = await runCandidate("fresh", {
-        profileText: fresh.profileText,
-        label: "fresh",
-        accountPath: fresh.accountPath,
-      })
-      if (freshResult.ok) return await adoptCandidate("fresh", freshResult)
-      const freshStopped = await handleFailure("fresh", freshResult)
-      if (freshStopped) return freshStopped
-
-      step("register backup wgcf identity")
-      const backup = await registerFreshIdentity(wgcf, dir, "backup", log, undefined, options.cancelled)
-      if ((!backup.ok && backup.step === "cancelled") || options.cancelled?.()) {
-        cleanupTempIdentity(dir, "backup")
-        return cancelledOutcome(keptPrevious())
-      }
-      if (backup.ok) {
-        try {
-          const backupResult = await runCandidate("backup", {
-            profileText: backup.profileText,
-            label: "backup",
-            accountPath: backup.accountPath,
-          })
-          if (backupResult.ok) return await adoptCandidate("backup", backupResult)
-          const backupStopped = await handleFailure("backup", backupResult)
-          if (backupStopped) return backupStopped
-        } finally {
-          cleanupTempIdentity(dir, "backup")
-        }
+        if (fresh.retryAfterMs !== undefined) retryAfterMs ??= fresh.retryAfterMs
       } else {
-        if (backup.retryAfterMs !== undefined) retryAfterMs ??= backup.retryAfterMs
-        step(`backup register failed step=${backup.step} error=${backup.error}`)
+        freshRegistered = true
+        const freshResult = await runCandidate("fresh", {
+          profileText: fresh.profileText,
+          label: "fresh",
+          accountPath: fresh.accountPath,
+        })
+        if (freshResult.ok) return await adoptCandidate("fresh", freshResult)
+        const freshStopped = await handleFailure("fresh", freshResult)
+        if (freshStopped) return freshStopped
+
+        step("register backup wgcf identity")
+        const backup = await registerFreshIdentity(wgcf, dir, "backup", log, undefined, options.cancelled)
+        if ((!backup.ok && backup.step === "cancelled") || options.cancelled?.()) {
+          cleanupTempIdentity(dir, "backup")
+          return cancelledOutcome(keptPrevious())
+        }
+        if (backup.ok) {
+          try {
+            const backupResult = await runCandidate("backup", {
+              profileText: backup.profileText,
+              label: "backup",
+              accountPath: backup.accountPath,
+            })
+            if (backupResult.ok) return await adoptCandidate("backup", backupResult)
+            const backupStopped = await handleFailure("backup", backupResult)
+            if (backupStopped) return backupStopped
+          } finally {
+            cleanupTempIdentity(dir, "backup")
+          }
+        } else {
+          if (backup.retryAfterMs !== undefined) retryAfterMs ??= backup.retryAfterMs
+          step(`backup register failed step=${backup.step} error=${backup.error}`)
+        }
+      }
+    }
+
+    if (options.cancelled?.()) return cancelledOutcome(keptPrevious())
+
+    // In-place key rotation is only a fallback when fresh registration was
+    // skipped (backoff/recovery bypass) or failed. Like `warp-cli tunnel
+    // rotate-keys`, it enrolls a fresh device key on the existing registration
+    // and can still yield a new /64 while registration is rate-limited.
+    const previousAccountText =
+      previous?.accountPath && existsSync(previous.accountPath)
+        ? readFileSync(previous.accountPath, "utf8")
+        : undefined
+    const canRekey = !!previousAccountText && parseWgcfAccount(previousAccountText) !== undefined
+    if (canRekey && !freshRegistered) {
+      if (LarpcodeSettings.resolved().warpUpstreamProxy) {
+        log("[warp] skipping in-place key rotation while warpUpstreamProxy is configured")
+      } else {
+        let accountText = previousAccountText!
+        for (let attempt = 1; attempt <= MAX_IN_PLACE_KEY_ROTATIONS; attempt++) {
+          if (options.cancelled?.()) return cancelledOutcome(keptPrevious())
+          step(attempt === 1 ? "rotate wgcf device key" : `rotate wgcf device key attempt=${attempt}`)
+          const lock = await acquireRegistrationLock(dir)
+          if (!lock.ok) {
+            log(`[warp] registration lock busy during key rotation: ${lock.error}`)
+            step(`device key rotation skipped step=register error=${lock.error}`)
+            break
+          }
+          let rotated:
+            | { ok: true; accountText: string; privateKey: string; publicKey: string }
+            | Failure
+          try {
+            if (options.cancelled?.()) return cancelledOutcome(keptPrevious())
+            rotated = await rotateWgcfAccountKey(accountText, {
+              fetchImpl: options.keyRotateFetch,
+              cancelled: options.cancelled,
+              log,
+            })
+            if (rotated.ok) {
+              rmSync(rotatePaths.profilePath, { force: true })
+              writeFileSync(rotatePaths.accountPath, rotated.accountText, { encoding: "utf8", mode: 0o600 })
+            }
+          } catch (error) {
+            rotated = {
+              ok: false,
+              step: "key-rotate",
+              error: error instanceof Error ? error.message : String(error),
+            }
+          } finally {
+            lock.release()
+          }
+          if (!rotated.ok) {
+            if (rotated.step === "cancelled" || options.cancelled?.()) return cancelledOutcome(keptPrevious())
+            step(`device key rotation failed step=${rotated.step} error=${rotated.error}`)
+            break
+          }
+          rekeyed = true
+          accountText = rotated.accountText
+          const generated = await generateProfile(
+            wgcf,
+            rotatePaths.accountPath,
+            rotatePaths.profilePath,
+            log,
+            preferredEndpoint,
+            options.cancelled,
+          )
+          if (!generated.ok) {
+            if (generated.step === "cancelled" || options.cancelled?.()) return cancelledOutcome(keptPrevious())
+            step(`rotated profile generation failed step=${generated.step} error=${generated.error}`)
+            break
+          }
+          lastRotated = {
+            profileText: generated.profileText,
+            label: "rotated-key",
+            accountPath: rotatePaths.accountPath,
+          }
+          const rotatedResult = await runCandidate("rotated", lastRotated)
+          if (rotatedResult.ok) return await adoptCandidate("rotated", rotatedResult)
+          const rotatedStopped = await handleFailure("rotated", rotatedResult)
+          if (rotatedStopped) return rotatedStopped
+          // Another key rotation only makes sense when the identity itself was
+          // rejected; a network/config failure will not be fixed by a new key.
+          if (!isIdentityFailure(rotatedResult)) break
+        }
       }
     }
 

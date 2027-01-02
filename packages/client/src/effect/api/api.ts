@@ -2308,6 +2308,7 @@ export type EventSubscribeInput = {
         | "installation.updated"
         | "installation.update-available"
         | "larpcode.egress.updated"
+        | "larpcode.limits.cleared"
         | "vcs.branch.updated"
         | "mcp.status.changed"
         | "mcp.resources.changed"

@@ -3,6 +3,7 @@ import { Effect } from "effect"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { SessionExecution } from "@opencode/core/session/execution"
 
@@ -130,7 +131,9 @@ const fakeContext = {
               ? {
                   id: `msg_probe_${++probeMessageSeq}`,
                   type: "assistant",
-                  error: { type: "provider.free-limit", retryAfterMs: 60_000 },
+                  // Distinct back-at times model independent per-address limits
+                  // (a repeated back-at means the probe chat itself is limited).
+                  error: { type: "provider.free-limit", retryAfterMs: 60_000 + probeMessageSeq * 10_000 },
                   time: { created: Date.now() },
                 }
               : outcome === "unknown"
@@ -147,9 +150,8 @@ const fakeContext = {
                     time: { created: Date.now() },
                   }
           probeMessages.get(sessionID)?.push(message)
-          // A reused probe chat advances to the next scripted reply; limit
-          // replies delete the chat and the next create pulls from the queue.
-          if (outcome === "unknown") probeOutcomes.set(sessionID, probeReplies.shift() ?? "ok")
+          // A reused probe chat advances to the next scripted reply.
+          probeOutcomes.set(sessionID, probeReplies.shift() ?? "ok")
         }
         return Effect.succeed({})
       }
@@ -285,9 +287,64 @@ function warpReady(exitIp = "203.0.113.5") {
   state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp })
 }
 
+const hybridTorTunnel = {
+  dir: root,
+  torrcPath: path.join(root, "hybrid-torrc"),
+  pidFile: path.join(root, "hybrid-tor.pid"),
+  logPath: path.join(root, "hybrid-tor.log"),
+  cookiePath: path.join(root, "hybrid-cookie"),
+  socksPort: 45001,
+  controlPort: 45002,
+  httpPort: 45003,
+  socksUrl: "socks5://127.0.0.1:45001",
+  httpUrl: "http://127.0.0.1:45003",
+  exitIp: "198.51.100.8",
+}
+
+async function hybridReady(warpIps: string[], torIps: string[]) {
+  process.env.LARPCODE_EGRESS = "hybrid"
+  process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+  const calls = { warp: [] as string[], tor: [] as string[] }
+  let warpIndex = 0
+  let torIndex = 0
+  const warpInitial = { ...rotatedTunnel, exitIp: "203.0.113.5" }
+  service._resetEgressServiceForTests({
+    stopWarp: async () => {},
+    stopMasque: async () => {},
+    stopTor: async () => {},
+    setupWarp: async () => ({ ok: true as const, tunnel: warpInitial }),
+    setupTor: async () => ({ ok: true as const, tunnel: hybridTorTunnel }),
+    rotateWarp: async (options: any) => {
+      const ip = warpIps[Math.min(warpIndex++, warpIps.length - 1)] ?? "203.0.113.99"
+      calls.warp.push(ip)
+      return {
+        status: "rotated" as const,
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...warpInitial, exitIp: ip },
+      }
+    },
+    rotateTor: async (options: any) => {
+      const ip = torIps[Math.min(torIndex++, torIps.length - 1)] ?? "198.51.100.99"
+      calls.tor.push(ip)
+      return {
+        status: "rotated" as const,
+        ip_before: options?.ipBefore ?? "198.51.100.8",
+        ip_after: ip,
+        steps: ["new identity"],
+      }
+    },
+  })
+  const applied = await service.applyEgressMode("hybrid")
+  expect(applied).toMatchObject({ ok: true, state: { phase: "ready" } })
+  return calls
+}
+
 const QUOTA = '{"error":"FreeUsageLimitError"}'
 
 const FAST_RESET = {
+  probeMode: "pool",
   autoWaveCooldownMs: 0,
   autoSettleWaitMs: 0,
   autoSettlePollMs: 1,
@@ -342,15 +399,15 @@ function appendAssistantContext(sessionID: string, tokens = 2_000) {
   sessionMessages.set(sessionID, list)
 }
 
-async function registerPlugin() {
-  await Effect.runPromise(
-    Effect.scoped(plugin.Plugin.effect(fakeContext as never)).pipe(
-      Effect.provideService(Database.Service, { db: fakeDb as never }),
-      Effect.provideService(SessionExecution.Service, {
-        active: Effect.sync(() => new Set(activeSessions)),
-      } as never),
-    ),
+async function registerPlugin(bus?: unknown) {
+  let effect = Effect.scoped(plugin.Plugin.effect(fakeContext as never)).pipe(
+    Effect.provideService(Database.Service, { db: fakeDb as never }),
+    Effect.provideService(SessionExecution.Service, {
+      active: Effect.sync(() => new Set(activeSessions)),
+    } as never),
   )
+  if (bus !== undefined) effect = effect.pipe(Effect.provideService(Bus.Service, bus as never))
+  await Effect.runPromise(effect)
 }
 
 afterAll(() => {
@@ -399,6 +456,7 @@ beforeEach(async () => {
   rotation.resetRotationLimit()
   history.resetEgressHistory()
   state.resetEgressSnapshot()
+  state.resetHybridMetrics()
   identityEpoch.resetEgressIdentityGenerationsForTests()
   service._resetEgressServiceForTests({
     rotateWarp: async (options: any) => {
@@ -422,6 +480,7 @@ afterEach(async () => {
   service._resetEgressServiceForTests()
   history.resetEgressHistory()
   state.resetEgressSnapshot()
+  state.resetHybridMetrics()
   rotation.resetRotationLimit()
   await sleep(10)
 })
@@ -488,6 +547,39 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(dbRuns[0]).toContain("UPDATE session_v2")
     expect(rotateWarpCalls).toBe(1)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
+  })
+
+  test("clears persisted free-limit markers and notifies clients when auto-reset resets counters", async () => {
+    warpReady()
+    process.env.LARPCODE_AUTO_CONTINUE = "0"
+    sessions.set("ses_chat", {})
+    const published: Array<{ type: string; data: unknown }> = []
+    await registerPlugin({
+      publish: (definition: { type: string }, data: unknown) =>
+        Effect.sync(() => {
+          published.push({ type: definition.type, data })
+          return {}
+        }),
+    })
+    const kvFile = path.join(root, "opencode", "kv.json")
+    fs.mkdirSync(path.dirname(kvFile), { recursive: true })
+    fs.writeFileSync(
+      kvFile,
+      JSON.stringify({ "free-limit": { resetAt: Date.now() + 60_000 }, "theme-mode": "dark" }),
+      "utf8",
+    )
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => rotation.rotationTimestamps().length === 1, "auto-reset rotation")
+    await waitFor(() => {
+      const stored = JSON.parse(fs.readFileSync(kvFile, "utf8")) as Record<string, unknown>
+      return !("free-limit" in stored)
+    }, "free-limit marker cleared")
+
+    const stored = JSON.parse(fs.readFileSync(kvFile, "utf8")) as Record<string, unknown>
+    expect(stored["free-limit"]).toBeUndefined()
+    expect(stored["theme-mode"]).toBe("dark")
+    expect(published).toContainEqual({ type: "larpcode.limits.cleared", data: { source: "auto-reset" } })
   })
 
   test.each([
@@ -584,8 +676,10 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
     expect(history.isBurnedIp("203.0.113.9")).toBe(true)
     expect(history.isBurnedIp("203.0.113.10")).toBe(false)
-    expect(probeCreated).toHaveLength(2)
-    expect(probeRemoved).toEqual(["ses_probe_1"])
+    // The probe chat is reused across addresses; only a repeated back-at time
+    // (the chat itself being limited) drops it.
+    expect(probeCreated).toHaveLength(1)
+    expect(probeRemoved).toEqual([])
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
     expect(rotation.rotationTimestamps()).toHaveLength(2)
   })
@@ -610,18 +704,73 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
     await waitFor(
-      () => rotation.rotationTimestamps().length === 3 && probeRemoved.length === 2,
+      () =>
+        rotation.rotationTimestamps().length === 3 &&
+        (probeMessages.get("ses_probe_1")?.length ?? 0) === 3,
       "three capped rotation attempts",
     )
     await sleep(80)
 
     expect(rotateWarpCalls).toBe(3)
-    expect(probeCreated).toHaveLength(3)
-    expect(probeRemoved).toEqual(["ses_probe_1", "ses_probe_2"])
+    expect(probeCreated).toEqual(["ses_probe_1"])
+    expect(probeRemoved).toEqual([])
     expect(syntheticCalls).toHaveLength(0)
     expect(history.isBurnedIp("203.0.113.11")).toBe(true)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
     expect(rotation.rotationTimestamps()).toHaveLength(3)
+  })
+
+  test("the default no-probe path verifies the rotated address without spending a probe chat", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, probeMode: "none" },
+      traceOverride: async () => ({ ok: true, ip: "203.0.113.9", warpOn: true }),
+    })
+    await registerPlugin()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after verified rotation")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(1)
+    expect(probeCreated).toEqual([])
+    expect(probeRemoved).toEqual([])
+    expect(history.isBurnedIp("203.0.113.5")).toBe(true)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
+    expect(state.readDiagTail(200).lines.join("\n")).toContain(
+      "[auto-reset] verified mode=warp ip=203.0.113.9 serving=warp",
+    )
+  })
+
+  test("Hybrid fails over from a spent Tor exit to a fresh WARP exit and reports the serving route", async () => {
+    sessions.set("ses_chat", {})
+    const calls = await hybridReady(["203.0.113.50", "203.0.113.51"], ["198.51.100.20", "198.51.100.21"])
+    // Simulate the free-limit response arriving through WARP: it blocks WARP
+    // for opencode.ai, so recovery first rotates the Tor tunnel.
+    state.markEgressRequest("warp", "opencode.ai", "selected", { status: 429 })
+    probeReplies = ["limit", "limit", "ok"]
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after hybrid failover")
+    await sleep(20)
+
+    expect(calls.warp).toEqual(["203.0.113.50"])
+    expect(calls.tor).toEqual(["198.51.100.20", "198.51.100.21"])
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: "203.0.113.50",
+      tor: { exitIp: "198.51.100.21" },
+    })
+    expect(history.isBurnedIp("203.0.113.5")).toBe(true)
+    expect(history.isBurnedIp("198.51.100.20")).toBe(true)
+    expect(history.isBurnedIp("198.51.100.21")).toBe(true)
+    expect(history.isBurnedIp("203.0.113.50")).toBe(false)
+    expect(probeCreated).toHaveLength(1)
+    const log = state.readDiagTail(400).lines.join("\n")
+    expect(log).toContain("[auto-reset] failover from=tor to=warp reason=route-spent")
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
   })
 
   test("treats a same_ip rotation as still limited and rotates again", async () => {

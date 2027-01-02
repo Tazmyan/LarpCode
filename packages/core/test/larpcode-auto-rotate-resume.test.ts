@@ -1580,7 +1580,7 @@ describe("auto-rotate resume after rotation", () => {
     expect(log).toContain("[auto-rotate] rotate-start mode=warp")
     expect(log).toContain("[auto-rotate] rotate-outcome ok=true status=rotated mode=warp probe=unknown tries=1")
     expect(log).toContain("[auto-rotate] verified mode=warp ip_before=203.0.113.5 ip_after=203.0.113.6")
-    expect(log).toContain("[auto-rotate] limits-cleared json=2 kv=0 drafts=0")
+    expect(log).toContain("[auto-rotate] limits-cleared source=auto-rotate json=2 kv=0 drafts=0 files=1")
     expect(log).toContain("[auto-rotate] resume session=ses_verified mode=warp status=rotated probe=unknown")
   })
 

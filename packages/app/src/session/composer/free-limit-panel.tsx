@@ -1,4 +1,4 @@
-import { createSignal, onCleanup, Show } from "solid-js"
+import { createEffect, createSignal, onCleanup, Show } from "solid-js"
 import { Schema } from "effect"
 import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
@@ -6,6 +6,7 @@ import { useLanguage } from "@/runtime/i18n/language"
 import { usePlatform } from "@/runtime/platform/platform"
 import { Persist, persisted } from "@/runtime/persistence/storage"
 import { Persistence } from "@/runtime/persistence/schema"
+import { useServerSDK } from "@/runtime/server/client"
 import { useWorkspaceLocation } from "@/workspaces/location"
 import type { ModelSelection } from "@/providers/models/selection"
 import { limitResetAt } from "../usage-exceeded-dialogs"
@@ -21,6 +22,7 @@ const FreeLimitState = Persistence.struct({ resetAt: Schema.NullOr(Schema.Finite
 // provider ends it early.
 export function useFreeLimit(paid: () => boolean) {
   const location = useWorkspaceLocation()
+  const sdk = useServerSDK()
   const [state, setState] = persisted(Persist.global("free-limit"), FreeLimitState, { resetAt: null })
   const [now, setNow] = createSignal(Date.now())
 
@@ -33,6 +35,16 @@ export function useFreeLimit(paid: () => boolean) {
       )
     }),
   )
+
+  // Auto-reset recovery clears the server's local limit markers without a
+  // new session step, so drop the persisted banner as soon as it is cleared.
+  createEffect(() => {
+    const stop = sdk.event.on("larpcode.limits.cleared", () => {
+      setState("resetAt", null)
+      setNow(Date.now())
+    })
+    onCleanup(stop)
+  })
 
   const resetAt = () => state.resetAt
 

@@ -112,6 +112,12 @@ describe("usque sidecar arguments and readiness marker", () => {
     expect(usqueProxyArgs({ configPath: "/c", port: 1, username: "u", password: "p" })).not.toContain(
       "--connect-port",
     )
+    expect(
+      usqueProxyArgs({ configPath: "/c", port: 1, username: "u", password: "p", useIpv6: false }),
+    ).not.toContain("--ipv6")
+    expect(
+      usqueProxyArgs({ configPath: "/c", port: 1, username: "u", password: "p", useIpv6: true }),
+    ).toContain("--ipv6")
   })
 
   test("parses custom endpoints and rewrites only the endpoint fields of a usque config", () => {
@@ -147,16 +153,14 @@ describe("usque sidecar arguments and readiness marker", () => {
       ...original,
       endpoint_v4: "162.159.192.1",
       endpoint_h2_v4: "162.159.192.1",
-      endpoint_v6: "",
-      endpoint_h2_v6: "",
     })
     const v6 = rewriteMasqueConfig(JSON.stringify(original), "[2606:4700:103::3]:443")
     expect(JSON.parse(v6!)).toEqual({
       ...original,
       endpoint_v6: "2606:4700:103::3",
       endpoint_h2_v6: "2606:4700:103::3",
-      endpoint_v4: "",
-      endpoint_h2_v4: "",
+      endpoint_v4: "162.159.198.2",
+      endpoint_h2_v4: "162.159.198.2",
     })
     expect(rewriteMasqueConfig(JSON.stringify(original), "engage.cloudflareclient.com:2408")).toBeUndefined()
     expect(rewriteMasqueConfig("not json", "162.159.192.1:2408")).toBeUndefined()
@@ -308,7 +312,7 @@ describe("MASQUE same-registration key rotation", () => {
     expect(ran).toBe(false)
   })
 
-  test("continues to fresh registration when key rotation fails and preserves the live tunnel", async () => {
+  test("registers fresh first and only falls back to key rotation when fresh fails, preserving the live tunnel", async () => {
     const owner = "rotate-rekey-fail"
     const dir = warpStateDir(owner)
     fs.rmSync(dir, { recursive: true, force: true })
@@ -346,9 +350,11 @@ describe("MASQUE same-registration key rotation", () => {
       if (outcome.status !== "failed") throw new Error("expected failed outcome")
       expect(outcome.step).toBe("register")
       expect(outcome.keptPrevious).toBe(true)
-      expect(outcome.steps).toContain("rotate usque device key")
+      const freshIndex = outcome.steps.indexOf("register fresh usque identity")
+      const rekeyIndex = outcome.steps.indexOf("rotate usque device key")
+      expect(freshIndex).toBeGreaterThanOrEqual(0)
+      expect(rekeyIndex).toBeGreaterThan(freshIndex)
       expect(outcome.steps.some((line) => line.includes("device key rotation failed step=key-rotate"))).toBe(true)
-      expect(outcome.steps).toContain("register fresh usque identity")
       expect(outcome.steps).not.toContain("stop current tunnel")
       expect(readPidRecord(pidFile)).toMatchObject({ childPid: child.pid })
       expect(() => process.kill(child.pid!, 0)).not.toThrow()
@@ -750,6 +756,10 @@ if (command === "register") {
   const identity = {
     identity: tag + "-" + process.pid + "-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10),
     configPath,
+    endpoint_v4: "162.159.198.2",
+    endpoint_v6: "2606:4700:103::2",
+    endpoint_h2_v4: "162.159.198.2",
+    endpoint_h2_v6: "2606:4700:103::2",
   }
   fs.mkdirSync(path.dirname(configPath), { recursive: true })
   fs.writeFileSync(configPath, JSON.stringify(identity))
@@ -767,7 +777,7 @@ if (command === "l4-http-proxy") {
       const config = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : ""
       fs.writeFileSync(
         path.join(recordDir, String(process.pid) + ".json"),
-        JSON.stringify({ pid: process.pid, configPath, config, port }),
+        JSON.stringify({ pid: process.pid, configPath, config, port, args }),
       )
     } catch {}
   }
@@ -834,6 +844,7 @@ type FakeProxyRecord = {
   readonly configPath: string
   readonly config: string
   readonly port: number
+  readonly args: ReadonlyArray<string>
 }
 
 function proxyRecords(dir: string): FakeProxyRecord[] {
@@ -982,6 +993,51 @@ describe("MASQUE blue/green rotation with a supervised fake usque", () => {
       )
       expect(logs.some((line) => line.includes("[masque] rejected ip=203.0.113.5 step=same-ip"))).toBe(true)
       expect(fs.readFileSync(old.savedPath, "utf8")).not.toBe(config)
+    } finally {
+      await stopMasque(owner)
+    }
+  }, 30_000)
+
+  test("passes --ipv6 and the custom port to usque for an IPv6 endpoint candidate", async () => {
+    const owner = "rotate-ipv6-flag"
+    const { dir } = await configureFakeUsque(owner)
+    const config = JSON.stringify({
+      id: "old-device",
+      access_token: "old-token",
+      private_key: "",
+      endpoint_v4: "162.159.198.2",
+      endpoint_v6: "2606:4700:103::2",
+      endpoint_h2_v4: "162.159.198.2",
+      endpoint_h2_v6: "2606:4700:103::2",
+    })
+    const old = await startOldMasque(owner, { config, ip: "203.0.113.5" })
+    try {
+      process.env.LARPCODE_WARP_ENDPOINTS = "[2606:4700:103::3]:8443"
+      const probe = makeMasqueProbe({
+        owner,
+        ip: (port) => (port === old.tunnel.httpPort ? "203.0.113.5" : "2001:db8::42"),
+      })
+      const outcome = await rotateMasque({
+        owner,
+        skipDependencies: true,
+        ipBefore: "203.0.113.5",
+        probeFetch: probe.fetchImpl,
+        readyTimeoutMs: 5_000,
+        traceTimeoutMs: 1_000,
+        maxEndpointAttempts: 1,
+      })
+      expect(outcome.status).toBe("rotated")
+      if (outcome.status !== "rotated") throw new Error("expected rotated outcome")
+      expect(outcome.ip_after).toBe("2001:db8::42")
+      const records = proxyRecords(dir)
+      const freshProxy = records.find((record) => record.args.includes("--ipv6"))
+      expect(freshProxy).toBeDefined()
+      expect(freshProxy!.args).toContain("--ipv6")
+      expect(freshProxy!.args).toContain("--connect-port")
+      expect(freshProxy!.args).toContain("8443")
+      const written = JSON.parse(freshProxy!.config) as Record<string, unknown>
+      expect(written.endpoint_v6).toBe("2606:4700:103::3")
+      expect(written.endpoint_v4).toBe("162.159.198.2")
     } finally {
       await stopMasque(owner)
     }

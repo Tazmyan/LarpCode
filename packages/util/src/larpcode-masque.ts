@@ -261,6 +261,8 @@ export function usqueProxyArgs(options: {
   readonly password: string
   /** Custom MASQUE endpoint port; omitted keeps usque's default (443). */
   readonly connectPort?: number
+  /** Select the config's IPv6 endpoint; usque defaults to the IPv4 endpoint. */
+  readonly useIpv6?: boolean
 }): string[] {
   return [
     "l4-http-proxy",
@@ -275,6 +277,7 @@ export function usqueProxyArgs(options: {
     "--password",
     options.password,
     ...(options.connectPort !== undefined ? ["--connect-port", String(options.connectPort)] : []),
+    ...(options.useIpv6 ? ["--ipv6"] : []),
   ]
 }
 
@@ -323,16 +326,15 @@ export function rewriteMasqueConfig(text: string, endpoint: string): string | un
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
   const config = { ...(value as Record<string, unknown>) }
+  // Only rewrite the selected family's endpoint fields. Leaving the other
+  // family intact keeps the config valid for usque (which validates both the
+  // IPv4 and IPv6 fields) and lets later fallback attempts toggle families.
   if (parsed.family === "v4") {
     config.endpoint_v4 = parsed.host
     config.endpoint_h2_v4 = parsed.host
-    config.endpoint_v6 = ""
-    config.endpoint_h2_v6 = ""
   } else {
     config.endpoint_v6 = parsed.host
     config.endpoint_h2_v6 = parsed.host
-    config.endpoint_v4 = ""
-    config.endpoint_h2_v4 = ""
   }
   return `${JSON.stringify(config, null, 2)}\n`
 }
@@ -647,6 +649,7 @@ async function startProxy(
     readonly cleanupPidFiles?: ReadonlyArray<string>
   },
   connectPort?: number,
+  useIpv6?: boolean,
 ): Promise<{ ok: true; tunnel: WarpTunnel } | Failure> {
   const pidFile = paths?.pidFile ?? join(dir, PID_FILE)
   const logPath = paths?.logPath ?? join(dir, LOG_FILE)
@@ -674,7 +677,7 @@ async function startProxy(
     const spec: SupervisorSpec = {
       kind: "masque",
       binary: usque,
-      args: usqueProxyArgs({ configPath, port, username, password, connectPort }),
+      args: usqueProxyArgs({ configPath, port, username, password, connectPort, useIpv6 }),
       configPath,
       parentPid: process.pid,
       pidFile,
@@ -876,6 +879,7 @@ async function startProxyAcrossEndpoints(
       reject,
       paths,
       parsed.port,
+      parsed.family === "v6",
     )
     if (result.ok) return result
     if (result.step === "cancelled") {
@@ -1225,11 +1229,85 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
   }
 
   try {
-    // First try Cloudflare's same-registration key rotation (`usque enroll
-    // --regen-key`), which mirrors `warp-cli tunnel rotate-keys`: it PATCHes
-    // the existing device and often yields a fresh /64 without registering a
-    // new account, including while fresh registration is rate-limited.
-    if (previousText && isUsqueConfigKeyRotatable(previousText)) {
+    // Fresh registration is the primary rotation path: usque's `enroll
+    // --regen-key` on the same registration often keeps the old exit, and
+    // spending it first delays or blocks fresh registrations.
+    let freshRegistered = false
+    skippedBackoff = options.skipFreshRegistration === true ? registrationBackoffRemaining(dir) : 0
+    if (options.skipFreshRegistration === true) {
+      step(
+        skippedBackoff > 0
+          ? `fresh registration skipped reason=registration-backoff remaining_ms=${skippedBackoff}`
+          : "fresh registration skipped reason=recovery-bypass",
+      )
+    } else {
+      step("register fresh usque identity")
+      const fresh = await registerIdentity(deps.usque, dir, "fresh", log, options.cancelled)
+      if (!fresh.ok) {
+        rmSync(tempConfigPath(dir, "fresh"), { force: true })
+        if (cancelled() || fresh.step === "cancelled") return cancelledOutcome(keptPrevious())
+        step(`register failed step=${fresh.step} error=${fresh.error}`)
+        firstFailure ??= {
+          ok: false,
+          step: fresh.step,
+          error: fresh.error,
+          ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
+        }
+        if (fresh.retryAfterMs !== undefined) retryAfterMs ??= fresh.retryAfterMs
+      } else {
+        const freshText = readConfigText(fresh.configPath)
+        rmSync(fresh.configPath, { force: true })
+        if (!freshText) {
+          const failure = {
+            ok: false as const,
+            step: "register",
+            error: "usque register did not produce a usable config",
+            retryable: true,
+          }
+          step(`register failed step=${failure.step} error=${failure.error}`)
+          firstFailure ??= failure
+        } else {
+          freshRegistered = true
+          const freshResult = await runCandidate("fresh", freshText)
+          if (freshResult.ok) return await adoptCandidate("fresh", freshResult, freshText)
+          if (freshResult.step === "cancelled" || cancelled()) return cancelledOutcome(keptPrevious())
+          firstFailure = freshResult
+          if (isIdentityFailure(freshResult)) identityFailure = freshResult
+          if (freshResult.retryAfterMs !== undefined) retryAfterMs = freshResult.retryAfterMs
+          step(`fresh identity failed step=${freshResult.step} error=${freshResult.error}`)
+
+          if (cancelled()) return cancelledOutcome(keptPrevious())
+          step("register backup usque identity")
+          const backup = await registerIdentity(deps.usque, dir, "backup", log, options.cancelled)
+          if (!backup.ok) {
+            rmSync(tempConfigPath(dir, "backup"), { force: true })
+            if (cancelled() || backup.step === "cancelled") return cancelledOutcome(keptPrevious())
+            if (backup.retryAfterMs !== undefined) retryAfterMs = backup.retryAfterMs
+            step(`backup register failed step=${backup.step} error=${backup.error}`)
+          } else {
+            const backupText = readConfigText(backup.configPath)
+            rmSync(backup.configPath, { force: true })
+            if (!backupText) {
+              step("backup register failed step=register error=usque register did not produce a usable config")
+            } else {
+              const backupResult = await runCandidate("backup", backupText)
+              if (backupResult.ok) return await adoptCandidate("backup", backupResult, backupText)
+              if (backupResult.step === "cancelled" || cancelled()) return cancelledOutcome(keptPrevious())
+              if (isIdentityFailure(backupResult)) identityFailure ??= backupResult
+              if (backupResult.retryAfterMs !== undefined) retryAfterMs = backupResult.retryAfterMs
+              step(`backup identity failed step=${backupResult.step} error=${backupResult.error}`)
+            }
+          }
+        }
+      }
+    }
+
+    if (cancelled()) return cancelledOutcome(keptPrevious())
+
+    // Same-registration key rotation (`usque enroll --regen-key`) is only a
+    // fallback when fresh registration was skipped or failed; it can still
+    // yield a new /64 while registration is rate-limited.
+    if (!freshRegistered && previousText && isUsqueConfigKeyRotatable(previousText)) {
       let sourceText = previousText
       for (let attempt = 1; attempt <= MAX_IN_PLACE_KEY_ROTATIONS; attempt++) {
         if (cancelled()) return cancelledOutcome(keptPrevious())
@@ -1271,90 +1349,15 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
         const rotatedResult = await runCandidate("rotated", lastRotatedText)
         if (rotatedResult.ok) return await adoptCandidate("rotated", rotatedResult, lastRotatedText)
         if (rotatedResult.step === "cancelled" || cancelled()) return cancelledOutcome(keptPrevious())
-        if (isIdentityFailure(rotatedResult)) identityFailure = rotatedResult
-        if (rotatedResult.retryAfterMs !== undefined) retryAfterMs = rotatedResult.retryAfterMs
+        if (rotatedResult.retryAfterMs !== undefined) retryAfterMs ??= rotatedResult.retryAfterMs
         step(`rotated profile failed step=${rotatedResult.step} error=${rotatedResult.error}`)
+        if (!firstFailure) {
+          firstFailure = rotatedResult
+          if (isIdentityFailure(rotatedResult)) identityFailure = rotatedResult
+        }
         // Another key rotation only makes sense when the identity itself was
         // rejected; a tunnel/config failure will not be fixed by a new key.
         if (!isIdentityFailure(rotatedResult)) break
-      }
-    }
-
-    if (cancelled()) return cancelledOutcome(keptPrevious())
-
-    skippedBackoff = options.skipFreshRegistration === true ? registrationBackoffRemaining(dir) : 0
-    if (options.skipFreshRegistration === true) {
-      step(
-        skippedBackoff > 0
-          ? `fresh registration skipped reason=registration-backoff remaining_ms=${skippedBackoff}`
-          : "fresh registration skipped reason=recovery-bypass",
-      )
-    } else {
-      step("register fresh usque identity")
-      const fresh = await registerIdentity(deps.usque, dir, "fresh", log, options.cancelled)
-      if (!fresh.ok) {
-        rmSync(tempConfigPath(dir, "fresh"), { force: true })
-        if (cancelled() || fresh.step === "cancelled") return cancelledOutcome(keptPrevious())
-        step(`register failed step=${fresh.step} error=${fresh.error}`)
-        return {
-          status: "failed",
-          step: fresh.step,
-          error: fresh.error,
-          ip_before: ipBefore,
-          steps,
-          ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
-          ...(keptPrevious() ? { keptPrevious: true } : {}),
-        }
-      }
-      const freshText = readConfigText(fresh.configPath)
-      rmSync(fresh.configPath, { force: true })
-      if (!freshText) {
-        const failure = {
-          ok: false as const,
-          step: "register",
-          error: "usque register did not produce a usable config",
-          retryable: true,
-        }
-        step(`register failed step=${failure.step} error=${failure.error}`)
-        return {
-          status: "failed",
-          step: failure.step,
-          error: failure.error,
-          ip_before: ipBefore,
-          steps,
-          ...(keptPrevious() ? { keptPrevious: true } : {}),
-        }
-      }
-
-      const freshResult = await runCandidate("fresh", freshText)
-      if (freshResult.ok) return await adoptCandidate("fresh", freshResult, freshText)
-      if (freshResult.step === "cancelled" || cancelled()) return cancelledOutcome(keptPrevious())
-      firstFailure = freshResult
-      if (isIdentityFailure(freshResult)) identityFailure = freshResult
-      if (freshResult.retryAfterMs !== undefined) retryAfterMs = freshResult.retryAfterMs
-      step(`fresh identity failed step=${freshResult.step} error=${freshResult.error}`)
-
-      if (cancelled()) return cancelledOutcome(keptPrevious())
-      step("register backup usque identity")
-      const backup = await registerIdentity(deps.usque, dir, "backup", log, options.cancelled)
-      if (!backup.ok) {
-        rmSync(tempConfigPath(dir, "backup"), { force: true })
-        if (cancelled() || backup.step === "cancelled") return cancelledOutcome(keptPrevious())
-        if (backup.retryAfterMs !== undefined) retryAfterMs = backup.retryAfterMs
-        step(`backup register failed step=${backup.step} error=${backup.error}`)
-      } else {
-        const backupText = readConfigText(backup.configPath)
-        rmSync(backup.configPath, { force: true })
-        if (!backupText) {
-          step("backup register failed step=register error=usque register did not produce a usable config")
-        } else {
-          const backupResult = await runCandidate("backup", backupText)
-          if (backupResult.ok) return await adoptCandidate("backup", backupResult, backupText)
-          if (backupResult.step === "cancelled" || cancelled()) return cancelledOutcome(keptPrevious())
-          if (isIdentityFailure(backupResult)) identityFailure ??= backupResult
-          if (backupResult.retryAfterMs !== undefined) retryAfterMs = backupResult.retryAfterMs
-          step(`backup identity failed step=${backupResult.step} error=${backupResult.error}`)
-        }
       }
     }
 

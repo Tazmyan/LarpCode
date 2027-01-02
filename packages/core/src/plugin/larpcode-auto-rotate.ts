@@ -2,6 +2,7 @@ export * as LarpcodeAutoRotatePlugin from "./larpcode-auto-rotate.js"
 
 import { define, type Context as PluginContext } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
+import { LarpcodeEvent } from "@opencode/schema/larpcode-event"
 import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -16,6 +17,8 @@ import {
 } from "@opencode/util/larpcode-egress-history"
 import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity"
 import {
+  HYBRID_SPENT_MS,
+  failoverHybridTunnel,
   getEgressSnapshot,
   larpcodeDataDir,
   markIpOutcome,
@@ -23,9 +26,10 @@ import {
   writeDiag,
   type EgressMode,
   type EgressSnapshot,
+  type TunnelKind,
 } from "@opencode/util/larpcode-egress-state"
 import { TRACE_VERIFY_TIMEOUT_MS, waitForWarpTrace } from "@opencode/util/larpcode-warp"
-import { Cause, Effect, Exit, Stream } from "effect"
+import { Cause, Effect, Exit, Option, Stream } from "effect"
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import {
@@ -36,6 +40,7 @@ import {
   type RotationOutcome,
 } from "../larpcode-egress-service.js"
 import { resetUsageAndRotate } from "../larpcode-usage-reset.js"
+import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
 import { SessionExecution } from "../session/execution.js"
 import { clearLocalLimitState } from "../larpcode-limit-state.js"
@@ -377,6 +382,30 @@ const sleepers = new Set<() => void>()
 let rotateOverride: (() => Promise<RotationOutcome>) | undefined
 let traceOverride: ((proxyHttpUrl: string) => Promise<TraceCheck>) | undefined
 let controllerFailure: string | undefined
+let limitsClearedPublisher: ((source: string) => Promise<void>) | undefined
+
+/**
+ * Remove cached free-limit markers after a recovery and notify live clients so
+ * a persisted banner does not stay locked until its old reset time.
+ */
+async function clearLimitState(source: string): Promise<void> {
+  try {
+    const cleared = await clearLocalLimitState()
+    diag(
+      `limits-cleared source=${source} json=${cleared.json_keys} kv=${cleared.kv_keys} ` +
+        `drafts=${cleared.draft_keys} files=${cleared.files}`,
+    )
+    if (limitsClearedPublisher) {
+      try {
+        await limitsClearedPublisher(source)
+      } catch (error) {
+        diag(`limits-cleared-event-failed source=${source} error=${sanitizeDiagValue(errorText(error))}`)
+      }
+    }
+  } catch (error) {
+    diag(`limits-clear-failed source=${source} error=${sanitizeDiagValue(errorText(error))}`)
+  }
+}
 
 type AutoResetServices = {
   readonly db: Database.Interface["db"]
@@ -1292,9 +1321,10 @@ type AddressVerdict =
 async function waitForVerifiedReadiness(
   mode: RotationMode,
   gen: number,
+  generation: () => number = () => state.generation,
 ): Promise<"ready" | "direct" | "mode" | "not-ready" | "stopped"> {
   const deadline = Date.now() + timing.readinessWaitMs
-  while (gen === state.generation) {
+  while (gen === generation()) {
     const settings = LarpcodeSettings.resolved()
     if (settings.egress === "direct") return "direct"
     if (settings.egress !== mode) return "mode"
@@ -1315,9 +1345,10 @@ async function verifyRotatedAddress(
   outcome: RotationOutcome,
   before: ReadonlySet<string>,
   gen: number,
+  generation: () => number = () => state.generation,
 ): Promise<AddressVerdict> {
-  const ready = await waitForVerifiedReadiness(mode, gen)
-  if (gen !== state.generation || ready === "stopped") return { ok: false, reason: "verification stopped", stopped: true }
+  const ready = await waitForVerifiedReadiness(mode, gen, generation)
+  if (gen !== generation() || ready === "stopped") return { ok: false, reason: "verification stopped", stopped: true }
   if (ready === "direct") return { ok: false, reason: "Direct mode has no tunnel to verify." }
   if (ready === "mode") return { ok: false, reason: `Egress changed while verifying ${mode}.` }
   if (ready === "not-ready") return { ok: false, reason: "Egress is not ready after rotation." }
@@ -1329,7 +1360,10 @@ async function verifyRotatedAddress(
   if (before.has(identity)) return { ok: false, reason: `Exit address ${identity} was already used this round.` }
   if (isBurnedIp(identity)) return { ok: false, reason: `Exit address ${identity} is burned.` }
 
-  if (snapshot.mode === "warp" && snapshot.warp?.httpUrl) {
+  const verifyWarp =
+    snapshot.mode === "warp" ||
+    (snapshot.mode === "hybrid" && (outcome.servingTunnel ?? "warp") === "warp")
+  if (verifyWarp && snapshot.warp?.httpUrl) {
     let trace: TraceCheck
     try {
       trace = traceOverride
@@ -1338,7 +1372,7 @@ async function verifyRotatedAddress(
     } catch (error) {
       return { ok: false, reason: `WARP trace failed: ${errorText(error)}` }
     }
-    if (gen !== state.generation) return { ok: false, reason: "verification stopped", stopped: true }
+    if (gen !== generation()) return { ok: false, reason: "verification stopped", stopped: true }
     if (!trace.ok) return { ok: false, reason: `WARP trace did not confirm the new exit: ${trace.error ?? "unknown"}` }
     if (trace.warpOn === false) return { ok: false, reason: "WARP trace reported warp=off." }
     if (trace.ip) {
@@ -1891,15 +1925,7 @@ async function runController(ctx: ProbeContext, gen: number): Promise<void> {
           `probe=${result.probe ?? result.outcome?.probe ?? "unknown"} tries=${result.tries} ` +
           `ip_before=${result.outcome?.ip_before ?? "none"} ip_after=${result.outcome?.ip_after ?? "none"}`,
       )
-      try {
-        const cleared = await clearLocalLimitState()
-        diag(
-          `limits-cleared json=${cleared.json_keys} kv=${cleared.kv_keys} ` +
-            `drafts=${cleared.draft_keys} files=${cleared.files}`,
-        )
-      } catch (error) {
-        diag(`limits-clear-failed error=${errorText(error)}`)
-      }
+      await clearLimitState("auto-rotate")
       if (gen !== state.generation) return
       settlePending(result.outcome, mode)
       return
@@ -2235,6 +2261,20 @@ function sanitizeDiagValue(value: string | undefined): string {
   return value.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 240) || "none"
 }
 
+/** Which tunnel a hybrid snapshot is actually serving opencode.ai through. */
+function hybridServingTunnel(snapshot: EgressSnapshot): TunnelKind | undefined {
+  if (snapshot.mode !== "hybrid") return undefined
+  const route = snapshot.lastRequest?.route
+  if (route === "warp" || route === "tor") return route
+  const exit = canonicalEgressIdentity(snapshot.exitIp)
+  const torIp = canonicalEgressIdentity(snapshot.tor?.exitIp)
+  const warpIp = canonicalEgressIdentity(snapshot.warp?.exitIp)
+  if (exit && torIp === exit && warpIp !== exit) return "tor"
+  if (exit && warpIp === exit && torIp !== exit) return "warp"
+  if (snapshot.tor?.httpUrl && !snapshot.warp?.httpUrl) return "tor"
+  return "warp"
+}
+
 async function autoResetRotateUntilClear(
   ctx: ProbeContext,
   url: string,
@@ -2244,14 +2284,22 @@ async function autoResetRotateUntilClear(
   const maxAttempts = Math.max(1, Math.floor(timing.autoRotateMaxAttempts))
   const model = state.probeModel ?? Model.Ref.parse(PROBE_MODEL)
   const retryDelayMs = Math.max(0, timing.autoRotateRetryDelayMs)
+  // Only Hybrid has a second live tunnel to fail over to: a route that keeps
+  // failing or answering "limit" hands over to the other tunnel under Auto.
+  // Single-route WARP/Tor has nowhere to move, so it keeps its whole budget.
+  const autoRoute = mode === "hybrid" && LarpcodeSettings.resolved().autoRotate
   let egress: RotationOutcome | undefined
   let probe: ProbeState | undefined
   let rounds = 0
   let step: string | undefined
   let error: string | undefined
+  let fails = 0
+  let limitStreak = 0
   const seen = new Set<string>()
-  const initial = canonicalEgressIdentity(getEgressSnapshot().exitIp)
+  const initialSnapshot = getEgressSnapshot()
+  const initial = canonicalEgressIdentity(initialSnapshot.exitIp)
   if (initial) seen.add(initial)
+  let servingTunnel = hybridServingTunnel(initialSnapshot)
 
   // The address that hit the limit is spent before the first rotation attempt.
   burnCurrentEgressIp("quota limit")
@@ -2270,6 +2318,17 @@ async function autoResetRotateUntilClear(
     const cancelled = await cancellableSleep(retryDelayMs)
     return !cancelled && gen === autoState.generation
   }
+  /** Hand over to the other hybrid tunnel when the serving route is spent. */
+  const failoverIfSpent = (): boolean => {
+    if (!autoRoute || !routeIsSpent(fails, limitStreak, autoRoute)) return false
+    if (mode !== "hybrid" || !servingTunnel) return false
+    const spent = servingTunnel
+    servingTunnel = failoverHybridTunnel(spent, "opencode.ai", HYBRID_SPENT_MS)
+    writeDiag(`[auto-reset] failover from=${spent} to=${servingTunnel} reason=route-spent`)
+    fails = 0
+    limitStreak = 0
+    return true
+  }
 
   while (rounds < maxAttempts) {
     if (gen !== autoState.generation) return stoppedResult()
@@ -2283,6 +2342,7 @@ async function autoResetRotateUntilClear(
     egress = outcome
     step = outcome.step
     error = outcome.error
+    if (mode === "hybrid" && outcome.servingTunnel) servingTunnel = outcome.servingTunnel
     if (gen !== autoState.generation) return stoppedResult()
     if (outcome.status === "failed") {
       if (outcome.step === "mode" || outcome.step === "cancelled") return stoppedResult()
@@ -2299,38 +2359,84 @@ async function autoResetRotateUntilClear(
           ...(error ? { error } : {}),
         }
       }
+      fails += 1
+      limitStreak = 0
       probe = "failed"
+      const failedOver = failoverIfSpent()
       if (rounds >= maxAttempts) break
-      if (!(await waitRetry())) return stoppedResult()
+      if (!failedOver && !(await waitRetry())) return stoppedResult()
       continue
     }
-    if (outcome.status === "same_ip") {
-      // No new address to test; the exit IP is still the spent one.
-      probe = "limit"
+    if (outcome.status === "same_ip" || outcome.status === "unverified") {
+      // No fresh address was proven. A same-IP result means the spent exit is
+      // still in use; unverified means the replacement route was not proven.
+      const sameIdentity = canonicalEgressIdentity(outcome.ip_after ?? outcome.ip_before)
+      if (sameIdentity) seen.add(sameIdentity)
+      fails += 1
+      limitStreak = 0
+      probe = outcome.status === "unverified" ? "failed" : "limit"
+      const failedOver = failoverIfSpent()
       if (rounds >= maxAttempts) break
-      if (!(await waitRetry())) return stoppedResult()
-      continue
-    }
-    if (outcome.status === "unverified") {
-      // Process exit alone never proves the replacement route works.
-      probe = "failed"
-      if (rounds >= maxAttempts) break
-      if (!(await waitRetry())) return stoppedResult()
+      if (!failedOver && !(await waitRetry())) return stoppedResult()
       continue
     }
     const ip = outcome.ip_after ?? getEgressSnapshot().exitIp ?? ""
     const identity = canonicalEgressIdentity(ip)
     if (!identity) {
       // A missing externally observed IP is not a successful recovery.
+      fails += 1
+      limitStreak = 0
       probe = "failed"
+      const failedOver = failoverIfSpent()
       if (rounds >= maxAttempts) break
-      if (!(await waitRetry())) return stoppedResult()
+      if (!failedOver && !(await waitRetry())) return stoppedResult()
       continue
     }
     if (seen.has(identity) || isBurnedIp(identity)) {
+      seen.add(identity)
+      fails += 1
+      limitStreak = 0
       probe = "limit"
+      const failedOver = failoverIfSpent()
       if (rounds >= maxAttempts) break
-      if (!(await waitRetry())) return stoppedResult()
+      if (!failedOver && !(await waitRetry())) return stoppedResult()
+      continue
+    }
+    if (timing.probeMode === "none") {
+      // Default path: verify readiness and the changed exit (plus the WARP
+      // trace for WARP/Hybrid-WARP) without spending a probe chat request.
+      // `seen` must not contain the candidate yet, or the trace check would
+      // reject the address it is verifying.
+      const verified = await verifyRotatedAddress(mode, outcome, seen, gen, () => autoState.generation)
+      if (gen !== autoState.generation || verified.stopped === true) {
+        probe = "stopped"
+        return stoppedResult()
+      }
+      if (verified.ok) {
+        seen.add(identity)
+        seen.add(verified.ip)
+        writeDiag(
+          `[auto-reset] verified mode=${mode} ip=${verified.ip} serving=${servingTunnel ?? mode} rounds=${rounds}`,
+        )
+        return { egress, probe: "unknown", rounds, recovered: true }
+      }
+      seen.add(identity)
+      writeDiag(`[auto-reset] verify-failed mode=${mode} ip=${identity} reason=${verified.reason}`)
+      const failedVerify: RotationOutcome = {
+        ...outcome,
+        status: "failed",
+        step: "verify",
+        error: verified.reason,
+      }
+      egress = failedVerify
+      step = failedVerify.step
+      error = failedVerify.error
+      fails += 1
+      limitStreak = 0
+      probe = "failed"
+      const failedOver = failoverIfSpent()
+      if (rounds >= maxAttempts) break
+      if (!failedOver && !(await waitRetry())) return stoppedResult()
       continue
     }
     seen.add(identity)
@@ -2351,22 +2457,28 @@ async function autoResetRotateUntilClear(
       return stoppedResult()
     }
     probe = result.state
-    if (result.state === "ok") return { egress, probe: "ok", rounds, recovered: true }
+    if (result.state === "ok") {
+      return { egress, probe: "ok", rounds, recovered: true }
+    }
     if (result.state === "limit") {
-      // Still limited on the fresh address: burn it, drop the spent probe chat
-      // and retest on a clean chat after the next rotation.
+      // Still limited on the fresh address: burn it. The probe chat is reused
+      // across addresses; probeOnce drops it only when two addresses report the
+      // same back-at time (the chat itself is limited).
       burnEgressIp(ip, "quota limit", mode)
+      fails = 0
+      limitStreak += 1
+      const failedOver = failoverIfSpent()
       if (rounds >= maxAttempts) break
-      const previousProbe = loadProbeStore().sid
-      resetProbeStore()
-      if (previousProbe) await deleteProbeSession(ctx, previousProbe, state.generation)
-      if (gen !== autoState.generation) return stoppedResult()
-      if (!(await waitRetry())) return stoppedResult()
+      if (!failedOver && !(await waitRetry())) return stoppedResult()
       continue
     }
-    // failed / unknown: never treat an unanswered or errored probe as success.
+    // failed / unknown / retry: never treat an unanswered or errored probe as
+    // success. Count it as a route failure so Hybrid can fail over.
+    fails += 1
+    limitStreak = 0
+    const failedOver = failoverIfSpent()
     if (rounds >= maxAttempts) break
-    if (!(await waitRetry())) return stoppedResult()
+    if (!failedOver && !(await waitRetry())) return stoppedResult()
   }
   return {
     ...(egress ? { egress } : {}),
@@ -3141,6 +3253,10 @@ async function runAutoResetPass(
     console.warn(`[larpcode-auto-rotate] auto reset counters failed: ${String(caught)}`)
   }
   if (gen !== autoState.generation) return {}
+  if (resetOk) {
+    await clearLimitState("auto-reset")
+    if (gen !== autoState.generation) return {}
+  }
 
   let compacted: string | undefined
   let peerRecovered = false
@@ -3518,6 +3634,12 @@ export const Plugin = define({
   effect: Effect.fn("LarpcodeAutoRotatePlugin")(function* (ctx) {
     const database = yield* Database.Service
     const execution = yield* SessionExecution.Service
+    const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
+    limitsClearedPublisher = bus
+      ? async (source) => {
+          await Effect.runPromise(bus.publish(LarpcodeEvent.LimitsCleared, { source }))
+        }
+      : undefined
     const autoServices: AutoResetServices = { db: database.db, execution }
 
     const hook = (event: SessionHooks["http.response"]) =>

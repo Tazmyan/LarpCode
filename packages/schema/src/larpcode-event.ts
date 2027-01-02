@@ -13,4 +13,14 @@ export const EgressUpdated = Event.ephemeral({
   },
 })
 
-export const Definitions = Event.inventory(EgressUpdated)
+// Published after local free-limit markers are cleared (auto-reset recovery or
+// an explicit reset), so clients can drop a persisted free-limit banner without
+// waiting for its reset time or reloading.
+export const LimitsCleared = Event.ephemeral({
+  type: "larpcode.limits.cleared",
+  schema: {
+    source: Schema.String,
+  },
+})
+
+export const Definitions = Event.inventory(EgressUpdated, LimitsCleared)

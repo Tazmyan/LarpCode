@@ -46,6 +46,7 @@ beforeEach(async () => {
   process.env.XDG_DATA_HOME = root
   router.uninstallGlobalEgressFetch()
   state.resetEgressSnapshot()
+  state.resetHybridMetrics()
   state.setRawFetch(undefined)
   rotation.resetRotationLimit()
   service._resetEgressServiceForTests()
@@ -55,6 +56,7 @@ afterEach(async () => {
   await service.shutdownEgressService()
   service._resetEgressServiceForTests()
   state.resetEgressSnapshot()
+  state.resetHybridMetrics()
   state.setRawFetch(undefined)
   rotation.resetRotationLimit()
   router.uninstallGlobalEgressFetch()
@@ -1685,6 +1687,85 @@ describe("hybrid WARP/Tor mode", () => {
       ipAfter: torAfter,
     })
   })
+
+  test("hybrid attributes request exit and usage to the tunnel that actually served the request", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      setupMasque: async () => ({ ok: true as const, tunnel: warpTunnel }),
+      setupTor: async () => ({ ok: true as const, tunnel: torTunnel }),
+    })
+    expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
+
+    const served = state.markEgressRequest("tor", "opencode.ai", "selected", { status: 429, outcome: "limit" })
+    expect(served).toMatchObject({
+      mode: "hybrid",
+      exitIp: torTunnel.exitIp,
+      lastRequest: { host: "opencode.ai", route: "tor", status: 429 },
+    })
+    expect(served.requestLog?.[0]).toMatchObject({ route: "tor", ip: torTunnel.exitIp })
+    expect(served.ipUsage?.find((entry) => entry.ip === torTunnel.exitIp)?.limits).toBe(1)
+    expect(served.ipUsage?.some((entry) => entry.ip === warpTunnel.exitIp)).toBe(false)
+    // A 429 through Tor blocks only Tor for opencode.ai, so the router fails over to WARP.
+    expect(router.decideRoute("hybrid", "https://opencode.ai/v1/messages", served)).toMatchObject({
+      route: "warp",
+      host: "opencode.ai",
+    })
+  })
+
+  test("hybrid rotation fails over to the unblocked tunnel and reports it as serving", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    const torAfter = "198.51.100.9"
+    let warpRotations = 0
+    let torRotations = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      setupMasque: async () => ({ ok: true as const, tunnel: warpTunnel }),
+      setupTor: async () => ({ ok: true as const, tunnel: torTunnel }),
+      rotateWarp: async () => {
+        warpRotations += 1
+        throw new Error("must not rotate a blocked WARP tunnel")
+      },
+      rotateMasque: async () => {
+        warpRotations += 1
+        throw new Error("must not rotate a blocked WARP tunnel")
+      },
+      rotateTor: async () => {
+        torRotations += 1
+        return {
+          status: "rotated" as const,
+          ip_before: torTunnel.exitIp,
+          ip_after: torAfter,
+          steps: ["new identity"],
+        }
+      },
+    })
+    expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
+    // The free-limit refusal came through WARP and blocked it for opencode.ai.
+    state.markEgressRequest("warp", "opencode.ai", "selected", { status: 429 })
+
+    const outcome = await service.rotateEgress(undefined, { manual: true })
+    expect(warpRotations).toBe(0)
+    expect(torRotations).toBe(1)
+    expect(outcome).toMatchObject({
+      status: "rotated",
+      mode: "hybrid",
+      ip_before: warpTunnel.exitIp,
+      ip_after: torAfter,
+      servingTunnel: "tor",
+    })
+    expect(outcome.steps).toContain("hybrid skip=warp reason=blocked")
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: torAfter,
+      tor: { exitIp: torAfter },
+    })
+  })
 })
 
 describe("egress watchdog", () => {
@@ -1833,14 +1914,16 @@ describe("WARP recovery timer", () => {
     process.env.LARPCODE_EGRESS = "warp"
     process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
     let setupCalls = 0
+    let setupOptions: any
     service._resetEgressServiceForTests({
       recoveryBaseMs: 5,
       recoveryMaxMs: 20,
       stopWarp: async () => {},
       stopMasque: async () => {},
       waitForWarpTrace: async () => ({ ok: false, error: "trace down" }),
-      setupWarp: async () => {
+      setupWarp: async (options: any) => {
         setupCalls += 1
+        setupOptions = options
         return { ok: true, tunnel: { ...recoveredTunnel } }
       },
     })
@@ -1851,6 +1934,8 @@ describe("WARP recovery timer", () => {
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "failed", step: "test" })
 
     await waitForTest(() => setupCalls === 1 && state.getEgressSnapshot().phase === "ready")
+    // Recovery spends more of the endpoint pool before another fresh registration.
+    expect(setupOptions?.maxEndpointAttempts).toBe(5)
     expect(state.getEgressSnapshot()).toMatchObject({
       mode: "warp",
       phase: "ready",

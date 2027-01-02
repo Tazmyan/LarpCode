@@ -9,14 +9,19 @@ import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statS
 import { join } from "node:path"
 import {
   EgressNotReadyError,
+  HYBRID_SPENT_MS,
+  blockHybridTunnel,
+  clearHybridTunnelBlock,
   clientDescriptor,
   getEgressSnapshot,
+  hybridTunnelBlocked,
   isPidAlive,
   larpcodeDataDir,
   markIpBurned,
   publicEgressState,
   rawFetch,
   recordRotationHistory,
+  selectHybridTunnel,
   setEgressSnapshot,
   sleep,
   subscribeEgress,
@@ -95,6 +100,8 @@ export type RotationOutcome = {
   readonly error?: string
   readonly retryAfterMs?: number
   readonly logTail?: string[]
+  /** Hybrid only: the tunnel that will actually serve opencode.ai after this rotation. */
+  readonly servingTunnel?: "warp" | "tor"
 }
 
 export type EgressProbeResult = {
@@ -191,6 +198,11 @@ const WATCHDOG_ROUTE_INTERVAL_MS = 60_000
 
 /** Bounds for real WARP child operations so startup/rotation cannot hang forever. */
 const WARP_ENDPOINT_ATTEMPTS = 2
+/**
+ * Automatic recovery has no user waiting on it, so try the larger part of the
+ * anycast pool before paying for another registration cycle.
+ */
+const WARP_RECOVERY_ENDPOINT_ATTEMPTS = 5
 /** Give a cancelled WARP operation a moment to unwind before Direct stops tunnels. */
 const PREEMPT_GRACE_MS = 150
 
@@ -364,7 +376,12 @@ async function recoverWarp(reason: string): Promise<void> {
       }))
       writeDiag(`[egress] warp recovery start reason=${reason} attempt=${warpRecoveryAttempt}`)
       try {
-        const result = await enqueueFreeSetupWarp(carried, token, settings.warpProtocol)
+        const result = await enqueueFreeSetupWarp(
+          carried,
+          token,
+          settings.warpProtocol,
+          WARP_RECOVERY_ENDPOINT_ATTEMPTS,
+        )
         if (!result.ok && !isCancelled(token) && gen === preemptGeneration) scheduleWarpRecovery(reason)
       } catch (error) {
         if (isCancelled(token) || gen !== preemptGeneration) return
@@ -1527,6 +1544,7 @@ async function enqueueFreeSetupWarp(
   carried: ReturnType<typeof historyFields>,
   token: OperationToken,
   protocol: WarpProtocol,
+  endpointAttempts = WARP_ENDPOINT_ATTEMPTS,
 ): Promise<EgressOperationResult> {
   const setup = protocol === "masque" ? operations.setupMasque : operations.setupWarp
   const outcome = await setup({
@@ -1541,7 +1559,7 @@ async function enqueueFreeSetupWarp(
       }))
     },
     cancelled: () => isCancelled(token),
-    maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
+    maxEndpointAttempts: endpointAttempts,
   })
   if (isCancelled(token) || (!outcome.ok && outcome.step === "cancelled")) {
     if (supersededTunnelCleanup(token)) return cancelledOperation("warp")
@@ -2831,7 +2849,17 @@ export async function rotateEgress(
       let torStatus: string | undefined
       const hadWarp = Boolean(warpBefore) || Boolean(current.warp?.httpUrl)
       const hadTor = Boolean(torBefore)
-      if (hadWarp && !fallbackToTor) {
+      const hybridHost = "opencode.ai"
+      const warpBlocked = hybridTunnelBlocked("warp", hybridHost)
+      const torBlocked = hybridTunnelBlocked("tor", hybridHost)
+      // When one tunnel is already blocked/spent for opencode.ai, fail over to
+      // the other instead of rotating the blocked one (and consuming its
+      // registration budget). Both tunnels still rotate when neither is blocked.
+      const skipWarp = fallbackToTor || (hadWarp && hadTor && warpBlocked && !torBlocked)
+      const skipTor = !fallbackToTor && hadWarp && hadTor && torBlocked && !warpBlocked
+      if (skipWarp && hadWarp) subSteps.push("hybrid skip=warp reason=blocked")
+      if (skipTor && hadTor) subSteps.push("hybrid skip=tor reason=blocked")
+      if (hadWarp && !skipWarp) {
         if (!warpBefore) {
           warpFailure = { step: "not-running", error: "WARP is not running." }
         } else {
@@ -2903,10 +2931,11 @@ export async function rotateEgress(
             activeWarp = outcome.tunnel
             activeWarpProtocol = warpProtocol
             warpStatus = outcome.status
+            if (outcome.status === "rotated") clearHybridTunnelBlock("warp", hybridHost)
           }
         }
       }
-      if (hadTor && torBefore) {
+      if (hadTor && torBefore && !skipTor) {
         const outcome = await operations.rotateTor({
           owner: egressOwner(),
           tunnel: torBefore,
@@ -2934,8 +2963,17 @@ export async function rotateEgress(
           torFailure = { step: outcome.step, error: outcome.error }
         } else {
           torStatus = outcome.status
+          if (outcome.status === "rotated") clearHybridTunnelBlock("tor", hybridHost)
           if (outcome.ip_after && activeTor) activeTor = { ...activeTor, exitIp: outcome.ip_after }
         }
+      }
+      // A tunnel that could not produce a fresh address must not keep serving
+      // opencode.ai while the other tunnel did rotate.
+      if (warpFailure || warpStatus === "same_ip" || warpStatus === "unverified") {
+        blockHybridTunnel("warp", hybridHost, HYBRID_SPENT_MS)
+      }
+      if (torFailure || torStatus === "same_ip" || torStatus === "unverified") {
+        blockHybridTunnel("tor", hybridHost, HYBRID_SPENT_MS)
       }
       if (isCancelled(token)) {
         return rotationFailure(
@@ -2987,22 +3025,44 @@ export async function rotateEgress(
           ...(warpFailure?.retryAfterMs !== undefined ? { retryAfterMs: warpFailure.retryAfterMs } : {}),
         }
       }
-      const finalIp = fallbackToTor
-        ? (activeTor?.exitIp ?? activeWarp?.exitIp ?? current.exitIp)
-        : (activeWarp?.exitIp ?? activeTor?.exitIp ?? current.exitIp)
+      // Report the exit IP of the tunnel the router will actually use for
+      // opencode.ai after this rotation, respecting the same block/latency
+      // selection as live requests.
+      const chosen: "warp" | "tor" =
+        hasWarp && hasTor
+          ? selectHybridTunnel(hybridHost, { warp: true, tor: true })
+          : hasWarp
+            ? "warp"
+            : "tor"
+      const finalIp =
+        chosen === "warp"
+          ? (activeWarp?.exitIp ?? activeTor?.exitIp ?? current.exitIp)
+          : (activeTor?.exitIp ?? activeWarp?.exitIp ?? current.exitIp)
       const partialFailure = warpFailure ?? torFailure
       const partialError = partialFailure
         ? [warpFailure ? `WARP: ${warpFailure.error}` : undefined, torFailure ? `Tor: ${torFailure.error}` : undefined]
             .filter(Boolean)
             .join("; ")
         : undefined
+      const chosenStatus = chosen === "warp" ? warpStatus : torStatus
+      const chosenBefore =
+        chosen === "warp"
+          ? (warpBefore?.exitIp ?? current.warp?.exitIp ?? current.exitIp)
+          : (torBefore?.exitIp ?? current.tor?.exitIp ?? current.exitIp)
+      // A partial failure (e.g. WARP same-ip with Tor still serving) stays
+      // honest: report failed plus the failed tunnel's step, even though the
+      // surviving tunnel supplies the exit IP.
       const status = partialFailure
         ? "failed"
-        : warpStatus === "unverified" || torStatus === "unverified"
-          ? "unverified"
-          : finalIp && current.exitIp && finalIp === current.exitIp
+        : chosenStatus === "rotated"
+          ? finalIp && chosenBefore && finalIp === chosenBefore
             ? "same_ip"
             : "rotated"
+          : chosenStatus === "unverified"
+            ? "unverified"
+            : chosenStatus === "same_ip"
+              ? "same_ip"
+              : "failed"
       setEgressSnapshot({
         mode: "hybrid",
         phase: "ready",
@@ -3043,6 +3103,7 @@ export async function rotateEgress(
         ip_before: current.exitIp ?? null,
         ip_after: finalIp ?? null,
         steps: subSteps,
+        servingTunnel: chosen,
         ...(partialFailure ? { step: partialFailure.step, error: partialError } : {}),
         ...(warpFailure?.retryAfterMs !== undefined ? { retryAfterMs: warpFailure.retryAfterMs } : {}),
       }

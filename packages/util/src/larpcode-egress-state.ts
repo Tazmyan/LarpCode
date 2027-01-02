@@ -335,6 +335,13 @@ export function markEgressRequest(
     })
   }
   const now = Date.now()
+  // Hybrid routes each request through WARP or Tor; attribute usage and the
+  // latest exit to the tunnel that actually served the request, not always the
+  // primary tunnel.
+  const routeExitIp =
+    snapshot.mode === "hybrid" && (route === "warp" || route === "tor")
+      ? ((route === "warp" ? snapshot.warp?.exitIp : snapshot.tor?.exitIp) ?? snapshot.exitIp)
+      : snapshot.exitIp
   const entry: RequestLogEntry = {
     at: now,
     host,
@@ -344,11 +351,12 @@ export function markEgressRequest(
     ...(detail.durationMs !== undefined ? { durationMs: detail.durationMs } : {}),
     ...(detail.providerID !== undefined ? { providerID: detail.providerID } : {}),
     ...(detail.modelID !== undefined ? { modelID: detail.modelID } : {}),
-    ...(snapshot.exitIp ? { ip: snapshot.exitIp } : {}),
+    ...(routeExitIp ? { ip: routeExitIp } : {}),
   }
-  const ipUsage = snapshot.exitIp ? updateUsage(snapshot.ipUsage, snapshot.exitIp, detail, now) : snapshot.ipUsage
+  const ipUsage = routeExitIp ? updateUsage(snapshot.ipUsage, routeExitIp, detail, now) : snapshot.ipUsage
   return setEgressSnapshot({
     ...snapshot,
+    ...(routeExitIp ? { exitIp: routeExitIp } : {}),
     phase: "active",
     activeAt: snapshot.activeAt ?? now,
     lastRequest: {
@@ -803,6 +811,8 @@ type TunnelMetrics = {
 }
 
 const HYBRID_BLOCK_MS = 60_000
+/** How long a hybrid tunnel that could not produce a fresh address stays disfavored for opencode.ai. */
+export const HYBRID_SPENT_MS = 15 * 60_000
 const HYBRID_FAILURE_COOLDOWN_MS = 30_000
 const HYBRID_DEFAULT_LATENCY: Record<TunnelKind, number> = { warp: 200, tor: 800 }
 const HYBRID_SWITCH_HYSTERESIS_MS = 100
@@ -865,6 +875,29 @@ export function clearHybridTunnelBlock(tunnel: TunnelKind, host: string): void {
   entry.blockedUntil = 0
   entry.failures = 0
   tunnelMetrics.set(key, entry)
+}
+
+/**
+ * Fail over away from a spent hybrid tunnel: block it for a bounded cooldown
+ * and lift any cooldown on the other tunnel so the next rotation can use it.
+ * Returns the tunnel that should serve next.
+ */
+export function failoverHybridTunnel(
+  spent: TunnelKind,
+  host: string,
+  durationMs: number,
+  now: number = Date.now(),
+): TunnelKind {
+  const other: TunnelKind = spent === "warp" ? "tor" : "warp"
+  blockHybridTunnel(spent, host, durationMs, now)
+  clearHybridTunnelBlock(other, host)
+  return other
+}
+
+/** Whether a hybrid tunnel is currently blocked for one host. */
+export function hybridTunnelBlocked(tunnel: TunnelKind, host: string, now: number = Date.now()): boolean {
+  const entry = tunnelMetrics.get(metricKey(tunnel, host))
+  return entry !== undefined && entry.blockedUntil > now
 }
 
 export function selectHybridTunnel(
