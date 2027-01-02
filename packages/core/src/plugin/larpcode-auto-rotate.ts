@@ -108,6 +108,13 @@ export const PROBE_ID_PREFIX = "ses_probe"
 export const PROBE_DONE_MS = 5 * 60_000
 export const PROBE_MAX_MESSAGES = 40
 export const PROBE_SAME_BACK_MS = 5_000
+// After the pong probe passes, warm the fresh exit with three large multi-turn
+// requests so a cold address unlocks the gateway's large-payload gate before a
+// real (often long) chat resumes. LARPCODE_AUTO_ROTATE_WARM_IP=0 opts out.
+export const WARM_TURN_CHARS = 120_000
+export const WARM_UNITS = ["alpha beta gamma delta ", "one two three four ", "five six seven eight "] as const
+export const WARM_TURN_TIMEOUT_MS = 25_000
+export const WARM_TURN_POLL_MS = 450
 export const SHORT_RESET_WAIT_MS = 150_000
 export const SHORT_RESET_MARGIN_MS = 5_000
 export const PENDING_MAX_AGE_MS = 30 * 60_000
@@ -188,6 +195,8 @@ export type AutoRotateTiming = {
   readonly probeDoneMs: number
   readonly probeMaxMessages: number
   readonly probeSameBackMs: number
+  readonly warmTurnTimeoutMs: number
+  readonly warmTurnPollMs: number
   readonly readinessWaitMs: number
   readonly readinessPollMs: number
   readonly shortResetWaitMs: number
@@ -240,6 +249,8 @@ const DEFAULT_TIMING: AutoRotateTiming = {
   probeDoneMs: PROBE_DONE_MS,
   probeMaxMessages: PROBE_MAX_MESSAGES,
   probeSameBackMs: PROBE_SAME_BACK_MS,
+  warmTurnTimeoutMs: WARM_TURN_TIMEOUT_MS,
+  warmTurnPollMs: WARM_TURN_POLL_MS,
   readinessWaitMs: READINESS_WAIT_MS,
   readinessPollMs: READINESS_POLL_MS,
   shortResetWaitMs: SHORT_RESET_WAIT_MS,
@@ -1047,6 +1058,148 @@ function probeVerdict(
   return undefined
 }
 
+type WarmTurnVerdict =
+  | { readonly state: "limit"; readonly backAt: number }
+  | { readonly state: "retry" | "turn_done" | "proceed" }
+
+function warmTurnVerdict(
+  messages: ReadonlyArray<Record<string, unknown>>,
+  baseline: ProbeBaseline,
+): WarmTurnVerdict | undefined {
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!
+    if (!isNewProbeMessage(message, index, baseline)) continue
+    if (message.type === "idle") return { state: "proceed" }
+    if (message.type !== "assistant") continue
+    const error = message.error
+    if (error && typeof error === "object") {
+      const value = error as Record<string, unknown>
+      const classified = classifyProbeError({
+        type: typeof value.type === "string" ? value.type : undefined,
+        message: typeof value.message === "string" ? value.message : "",
+      })
+      if (classified === "limit") {
+        const retry =
+          typeof value.retryAfterMs === "number" && value.retryAfterMs > 0
+            ? value.retryAfterMs
+            : typeof message.retryAfterMs === "number" && message.retryAfterMs > 0
+              ? message.retryAfterMs
+              : 0
+        const time =
+          message.time && typeof message.time === "object"
+            ? (message.time as Record<string, unknown>).created
+            : undefined
+        const created = epochMs(time) ?? Date.now()
+        return { state: "limit", backAt: retry > 0 ? created + retry : 0 }
+      }
+      return { state: classified === "retry" ? "retry" : "proceed" }
+    }
+    if (hasProbeContent(message)) return { state: "turn_done" }
+  }
+  return undefined
+}
+
+export function buildWarmPrompt(unit: string, chars = WARM_TURN_CHARS): string {
+  const seed = unit.length > 0 ? unit : "alpha "
+  let out = ""
+  while (out.length < chars) {
+    const remaining = chars - out.length
+    out += remaining >= seed.length ? seed : seed.slice(0, remaining)
+  }
+  return `${out}\nReply with exactly: ok`
+}
+
+export function warmIpEnabledFrom(raw: string | undefined): boolean {
+  const value = raw?.trim().toLowerCase()
+  return !(value === "0" || value === "false" || value === "no" || value === "off" || value === "none")
+}
+
+function warmIpEnabled(): boolean {
+  return warmIpEnabledFrom(process.env.LARPCODE_AUTO_ROTATE_WARM_IP)
+}
+
+type WarmResult = {
+  readonly state: "ok" | "limit" | "retry" | "stopped"
+  readonly backAt?: number
+  readonly note?: string
+  readonly turns: number
+}
+
+/**
+ * Send the warmup turns inside the probe chat after pong passes. A limit answer
+ * marks the fresh exit spent; a transport error asks the probe loop to retry.
+ * Other errors and slow turns proceed, matching the probe's conservative
+ * "unknown is not a limit" behavior.
+ */
+async function warmProbeSession(ctx: ProbeContext, sessionID: string, gen: number): Promise<WarmResult> {
+  let turns = 0
+  for (const unit of WARM_UNITS) {
+    if (gen !== state.generation) return { state: "stopped", turns }
+    if (await cancellableSleep(200)) return { state: "stopped", turns }
+    if (gen !== state.generation) return { state: "stopped", turns }
+    const snapshot = await runSessionEffect(() =>
+      ctx.session.context({ sessionID: Session.ID.make(sessionID) }),
+    )
+    if (gen !== state.generation) return { state: "stopped", turns }
+    const baseline = snapshot.ok
+      ? probeBaseline(probeMessages(snapshot.value))
+      : { count: 0, ids: new Set<string>() }
+    const prompted = await runSessionEffect(() =>
+      ctx.session.prompt({ sessionID: Session.ID.make(sessionID), text: buildWarmPrompt(unit, WARM_TURN_CHARS) }),
+    )
+    turns += 1
+    if (gen !== state.generation) return { state: "stopped", turns }
+    if (!prompted.ok) {
+      const classified = classifyProbeError({
+        type: (prompted.error as { readonly type?: unknown } | undefined)?.type,
+        message: errorText(prompted.error),
+      })
+      if (classified === "limit") {
+        const retryAfter = probeErrorRetryAfter(prompted.error)
+        return {
+          state: "limit",
+          backAt: retryAfter > 0 ? Date.now() + retryAfter : 0,
+          note: errorText(prompted.error),
+          turns,
+        }
+      }
+      if (classified === "retry") return { state: "retry", note: errorText(prompted.error), turns }
+      return { state: "ok", turns }
+    }
+    const deadline = Date.now() + timing.warmTurnTimeoutMs
+    let completed = false
+    while (Date.now() < deadline) {
+      if (gen !== state.generation) return { state: "stopped", turns }
+      const result = await runSessionEffect(() =>
+        ctx.session.context({ sessionID: Session.ID.make(sessionID) }),
+      )
+      if (gen !== state.generation) return { state: "stopped", turns }
+      if (result.ok) {
+        const verdict = warmTurnVerdict(probeMessages(result.value), baseline)
+        if (verdict?.state === "limit") {
+          return { state: "limit", backAt: verdict.backAt, note: "warm turn hit free-limit", turns }
+        }
+        if (verdict?.state === "retry") {
+          return { state: "retry", note: "warm turn hit transport error", turns }
+        }
+        if (verdict?.state === "turn_done") {
+          completed = true
+          break
+        }
+        if (verdict?.state === "proceed") return { state: "ok", turns }
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      if (await cancellableSleep(Math.min(timing.warmTurnPollMs, remaining))) {
+        return { state: "stopped", turns }
+      }
+    }
+    if (!completed) return { state: "ok", turns }
+  }
+  writeDiag(`[auto-reset] warm ip ok turns=${turns}`)
+  return { state: "ok", turns }
+}
+
 function isNotFound(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false
   const value = error as { readonly _tag?: unknown; readonly name?: unknown; readonly message?: unknown }
@@ -1219,6 +1372,7 @@ async function probeOnce(ctx: ProbeContext, model: Model.Ref, gen: number, ip: s
   const activeID = sessionID!
   state.probing.add(activeID)
   let result: ProbeResult
+  let warmTurns = 0
   try {
     const prompted = await runSessionEffect(() =>
       ctx.session.prompt({ sessionID: Session.ID.make(activeID), text: PROBE_PROMPT }),
@@ -1244,6 +1398,20 @@ async function probeOnce(ctx: ProbeContext, model: Model.Ref, gen: number, ip: s
             }
     } else {
       result = await pollProbeAnswer(ctx, activeID, baseline, gen)
+      if (result.state === "ok" && gen === state.generation && warmIpEnabled()) {
+        const warmed = await warmProbeSession(ctx, activeID, gen)
+        warmTurns = warmed.turns
+        if (gen !== state.generation || warmed.state === "stopped") {
+          result = { state: "stopped" }
+        } else if (warmed.state === "limit" || warmed.state === "retry") {
+          result = {
+            state: warmed.state,
+            ...(warmed.backAt !== undefined ? { backAt: warmed.backAt } : {}),
+            ...(warmed.note !== undefined ? { note: warmed.note } : {}),
+            sessionID: activeID,
+          }
+        }
+      }
     }
   } finally {
     if (gen === state.generation) {
@@ -1256,7 +1424,9 @@ async function probeOnce(ctx: ProbeContext, model: Model.Ref, gen: number, ip: s
   if (gen !== state.generation || result.state === "stopped") return { state: "stopped" }
 
   const latest = loadProbeStore()
-  saveProbeStore(latest.sid === activeID ? { ...latest, count: (latest.count ?? 0) + 1 } : latest)
+  saveProbeStore(
+    latest.sid === activeID ? { ...latest, count: (latest.count ?? 0) + 1 + warmTurns } : latest,
+  )
 
   if (result.state === "limit") {
     const { drop } = recordProbeSpent(ip, result.backAt)

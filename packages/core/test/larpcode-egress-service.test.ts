@@ -1635,6 +1635,7 @@ describe("hybrid WARP/Tor mode", () => {
     process.env.LARPCODE_EGRESS = "hybrid"
     const torAfter = "198.51.100.9"
     let torRotations = 0
+    let torIpBefore: string | null | undefined
     service._resetEgressServiceForTests({
       stopWarp: async () => {},
       stopMasque: async () => {},
@@ -1648,11 +1649,12 @@ describe("hybrid WARP/Tor mode", () => {
         ip_before: warpTunnel.exitIp,
         steps: [],
       }),
-      rotateTor: async () => {
+      rotateTor: async (options: any) => {
         torRotations += 1
+        torIpBefore = options?.ipBefore
         return {
           status: "rotated" as const,
-          ip_before: torTunnel.exitIp,
+          ip_before: options?.ipBefore ?? torTunnel.exitIp,
           ip_after: torAfter,
           steps: ["new identity"],
         }
@@ -1664,11 +1666,14 @@ describe("hybrid WARP/Tor mode", () => {
 
     const outcome = await service.rotateEgress(undefined, { manual: true })
     expect(torRotations).toBe(1)
+    // Tor is checked against its own previous exit, not the global WARP exit.
+    expect(torIpBefore).toBe(torTunnel.exitIp)
     expect(outcome).toMatchObject({
-      status: "failed",
+      status: "rotated",
       mode: "hybrid",
       ip_before: warpTunnel.exitIp,
       ip_after: torAfter,
+      servingTunnel: "tor",
       step: "same-ip",
     })
     expect(outcome.error).toContain("WARP: WARP returned the same egress address as before rotation.")
@@ -1682,7 +1687,7 @@ describe("hybrid WARP/Tor mode", () => {
     })
     expect(state.getEgressSnapshot().warp).toBeUndefined()
     expect(state.getEgressSnapshot().lastRotation).toMatchObject({
-      status: "failed",
+      status: "rotated",
       ipBefore: warpTunnel.exitIp,
       ipAfter: torAfter,
     })
@@ -2049,9 +2054,13 @@ describe("hybrid auto mode with Psiphon and Lantern", () => {
     expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
 
     const outcome = await service.rotateEgress(undefined, { manual: true })
+    // The surviving serving tunnel (WARP) rotated fresh, so the round is
+    // adopted by auto-reset; the Psiphon failure is still reported honestly.
     expect(outcome).toMatchObject({
-      status: "failed",
+      status: "rotated",
       mode: "hybrid",
+      servingTunnel: "warp",
+      ip_after: "203.0.113.6",
       step: "connect",
     })
     expect(outcome.error).toContain("Psiphon: Psiphon did not connect in 60 s.")
@@ -2059,6 +2068,7 @@ describe("hybrid auto mode with Psiphon and Lantern", () => {
       mode: "hybrid",
       phase: "ready",
       error: "Psiphon: Psiphon did not connect in 60 s.",
+      exitIp: "203.0.113.6",
       lantern: { exitIp: lanternAfter.exitIp },
     })
     expect(state.getEgressSnapshot().psiphon).toBeUndefined()

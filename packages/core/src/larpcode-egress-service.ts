@@ -3190,7 +3190,7 @@ export async function rotateEgress(
           const rotate = warpProtocol === "masque" ? operations.rotateMasque : operations.rotateWarp
           const outcome = await rotate({
             owner: egressOwner(),
-            ipBefore: current.exitIp ?? null,
+            ipBefore: warpBefore.exitIp ?? current.warp?.exitIp ?? current.exitIp ?? null,
             log: (line) => writeDiag(line),
             onInstalling: (info) => {
               if (isCancelled(token)) return
@@ -3263,7 +3263,7 @@ export async function rotateEgress(
         const outcome = await operations.rotateTor({
           owner: egressOwner(),
           tunnel: torBefore,
-          ipBefore: current.exitIp ?? null,
+          ipBefore: torBefore.exitIp ?? current.tor?.exitIp ?? null,
           log: (line) => writeDiag(line),
         })
         subSteps.push(...outcome.steps)
@@ -3294,7 +3294,7 @@ export async function rotateEgress(
       if (hadPsiphon && psiphonBefore && !skipPsiphon) {
         const outcome = await operations.rotatePsiphon({
           owner: egressOwner(),
-          ipBefore: current.exitIp ?? null,
+          ipBefore: psiphonBefore.exitIp ?? current.psiphon?.exitIp ?? null,
           log: (line) => writeDiag(line),
           cancelled: () => isCancelled(token),
         })
@@ -3332,7 +3332,7 @@ export async function rotateEgress(
       if (hadLantern && lanternBefore && !skipLantern) {
         const outcome = await operations.rotateLantern({
           owner: egressOwner(),
-          ipBefore: current.exitIp ?? null,
+          ipBefore: lanternBefore.exitIp ?? current.lantern?.exitIp ?? null,
           log: (line) => writeDiag(line),
           cancelled: () => isCancelled(token),
         })
@@ -3480,16 +3480,16 @@ export async function rotateEgress(
         chosen === "warp"
           ? (warpBefore?.exitIp ?? current.warp?.exitIp ?? current.exitIp)
           : chosen === "tor"
-            ? (torBefore?.exitIp ?? current.tor?.exitIp ?? current.exitIp)
+            ? (torBefore?.exitIp ?? current.tor?.exitIp)
             : chosen === "psiphon"
-              ? (psiphonBefore?.exitIp ?? current.psiphon?.exitIp ?? current.exitIp)
-              : (lanternBefore?.exitIp ?? current.lantern?.exitIp ?? current.exitIp)
-      // A partial failure (e.g. WARP same-ip with Tor still serving) stays
-      // honest: report failed plus the failed tunnel's step, even though the
-      // surviving tunnel supplies the exit IP.
-      const status = partialFailure
-        ? "failed"
-        : chosenStatus === "rotated"
+              ? (psiphonBefore?.exitIp ?? current.psiphon?.exitIp)
+              : (lanternBefore?.exitIp ?? current.lantern?.exitIp)
+      // The outcome status describes the tunnel that will actually serve the
+      // next request. A failure on another live tunnel is reported through
+      // `error`/`step` and the snapshot, but must not hide a fresh, verified
+      // serving exit from auto-recovery probing and resume.
+      const status =
+        chosenStatus === "rotated"
           ? finalIp && chosenBefore && finalIp === chosenBefore
             ? "same_ip"
             : "rotated"

@@ -18,6 +18,7 @@ const envKeys = [
   "LARPCODE_AUTO_RESET",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_AUTO_ROTATE_PROBE",
+  "LARPCODE_AUTO_ROTATE_WARM_IP",
   "LARPCODE_RESUME_AFTER_ROTATION",
 ] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
@@ -37,10 +38,12 @@ function applyTestEnv() {
     "LARPCODE_AUTO_ROTATE",
     "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
     "LARPCODE_AUTO_ROTATE_PROBE",
+    "LARPCODE_AUTO_ROTATE_WARM_IP",
     "LARPCODE_RESUME_AFTER_ROTATION",
   ] as const) {
     delete process.env[key]
   }
+  process.env.LARPCODE_AUTO_ROTATE_WARM_IP = "0"
 }
 applyTestEnv()
 

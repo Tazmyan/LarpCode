@@ -17,6 +17,7 @@ const envKeys = [
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_AUTO_ROTATE_PROBE",
+  "LARPCODE_AUTO_ROTATE_WARM_IP",
   "LARPCODE_RESUME_AFTER_ROTATION",
   "NO_PROXY",
   "no_proxy",
@@ -57,6 +58,8 @@ let probeSeq = 0
 let probeMessageSeq = 0
 const probeOutcomes = new Map<string, ProbeReply>()
 const probeMessages = new Map<string, Array<Record<string, unknown>>>()
+const warmPrompts: string[] = []
+let warmOutcomes: ProbeReply[] = []
 const probeCreated: string[] = []
 const probeRemoved: string[] = []
 const sessionMessages = new Map<string, Array<Record<string, any>>>()
@@ -103,6 +106,33 @@ const fakeDb = {
 
 // `ctx.session.prompt` is typed with the branded Session.ID / session input
 // shapes; the fake records both fields the plugin passes.
+function appendProbeReply(sessionID: string, outcome: ProbeReply | undefined) {
+  const message =
+    outcome === "limit"
+      ? {
+          id: `msg_probe_${++probeMessageSeq}`,
+          type: "assistant",
+          // Distinct back-at times model independent per-address limits
+          // (a repeated back-at means the probe chat itself is limited).
+          error: { type: "provider.free-limit", retryAfterMs: 60_000 + probeMessageSeq * 10_000 },
+          time: { created: Date.now() },
+        }
+      : outcome === "unknown"
+        ? {
+            id: `msg_probe_${++probeMessageSeq}`,
+            type: "assistant",
+            error: { type: "provider.error", message: "boom" },
+            time: { created: Date.now() },
+          }
+        : {
+            id: `msg_probe_${++probeMessageSeq}`,
+            type: "assistant",
+            content: [{ type: "text", text: "pong" }],
+            time: { created: Date.now() },
+          }
+  probeMessages.get(sessionID)?.push(message)
+}
+
 const fakeContext = {
   session: {
     hook: (name: string, fn: Handler) => {
@@ -125,32 +155,13 @@ const fakeContext = {
     prompt: (input: { sessionID: string; text: string }) => {
       const sessionID = String(input.sessionID)
       if (probeOutcomes.has(sessionID) || sessionID.startsWith("ses_probe")) {
+        if (sessionID.startsWith("ses_probe") && input.text.endsWith("\nReply with exactly: ok")) {
+          warmPrompts.push(input.text)
+          appendProbeReply(sessionID, warmOutcomes.shift() ?? "ok")
+          return Effect.succeed({})
+        }
         if (probeOutcomes.has(sessionID)) {
-          const outcome = probeOutcomes.get(sessionID)
-          const message =
-            outcome === "limit"
-              ? {
-                  id: `msg_probe_${++probeMessageSeq}`,
-                  type: "assistant",
-                  // Distinct back-at times model independent per-address limits
-                  // (a repeated back-at means the probe chat itself is limited).
-                  error: { type: "provider.free-limit", retryAfterMs: 60_000 + probeMessageSeq * 10_000 },
-                  time: { created: Date.now() },
-                }
-              : outcome === "unknown"
-                ? {
-                    id: `msg_probe_${++probeMessageSeq}`,
-                    type: "assistant",
-                    error: { type: "provider.error", message: "boom" },
-                    time: { created: Date.now() },
-                  }
-                : {
-                    id: `msg_probe_${++probeMessageSeq}`,
-                    type: "assistant",
-                    content: [{ type: "text", text: "pong" }],
-                    time: { created: Date.now() },
-                  }
-          probeMessages.get(sessionID)?.push(message)
+          appendProbeReply(sessionID, probeOutcomes.get(sessionID))
           // A reused probe chat advances to the next scripted reply.
           probeOutcomes.set(sessionID, probeReplies.shift() ?? "ok")
         }
@@ -524,6 +535,8 @@ beforeEach(async () => {
   probeMessageSeq = 0
   probeOutcomes.clear()
   probeMessages.clear()
+  warmPrompts.length = 0
+  warmOutcomes = []
   probeCreated.length = 0
   probeRemoved.length = 0
   sessionMessages.clear()
@@ -539,6 +552,7 @@ beforeEach(async () => {
   sessionMessageSeq = 0
   plugin._resetAutoRotateForTests({ timing: FAST_RESET })
   for (const key of envKeys.slice(1)) delete process.env[key]
+  process.env.LARPCODE_AUTO_ROTATE_WARM_IP = "0"
   process.env.XDG_DATA_HOME = root
   rotation.resetRotationLimit()
   history.resetEgressHistory()
@@ -881,6 +895,81 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(state.readDiagTail(200).lines.join("\n")).toContain(
       "[auto-reset] verified mode=warp ip=203.0.113.9 serving=warp",
     )
+  })
+
+  test("warms a fresh exit with three large turns after pong before resuming", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    process.env.LARPCODE_AUTO_ROTATE_WARM_IP = "1"
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, warmTurnPollMs: 1, warmTurnTimeoutMs: 200 },
+    })
+    await registerPlugin()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after warmup turns")
+
+    expect(rotateWarpCalls).toBe(1)
+    expect(warmPrompts).toHaveLength(3)
+    for (const prompt of warmPrompts) {
+      expect(prompt.endsWith("\nReply with exactly: ok")).toBe(true)
+      expect(prompt.length).toBe(120_000 + "\nReply with exactly: ok".length)
+    }
+    expect(warmPrompts[0]!.startsWith("alpha beta gamma delta ")).toBe(true)
+    expect(warmPrompts[1]!.startsWith("one two three four ")).toBe(true)
+    expect(warmPrompts[2]!.startsWith("five six seven eight ")).toBe(true)
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(state.readDiagTail(200).lines.join("\n")).toContain("[auto-reset] warm ip ok turns=3")
+  })
+
+  test("a free-limit during warmup marks the fresh exit spent and rotates again", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    process.env.LARPCODE_AUTO_ROTATE_WARM_IP = "1"
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, autoRotateMaxAttempts: 3, warmTurnPollMs: 1, warmTurnTimeoutMs: 200 },
+    })
+    await registerPlugin()
+    warmOutcomes = ["limit"]
+    const ips = ["203.0.113.9", "203.0.113.10"]
+    rotateWarpOverride = async (options: any) => {
+      const ip = ips[rotateWarpCalls - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after warmed exit clears")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(warmPrompts).toHaveLength(4)
+    expect(history.isBurnedIp("203.0.113.9")).toBe(true)
+    expect(history.isBurnedIp("203.0.113.10")).toBe(false)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+  })
+
+  test("LARPCODE_AUTO_ROTATE_WARM_IP=0 opts out of post-pong warmup", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, warmTurnPollMs: 1, warmTurnTimeoutMs: 200 },
+    })
+    await registerPlugin()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "prompt without warmup")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(1)
+    expect(warmPrompts).toHaveLength(0)
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
   })
 
   test("Hybrid fails over from a spent Tor exit to a fresh WARP exit and reports the serving route", async () => {
