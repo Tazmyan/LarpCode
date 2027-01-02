@@ -3,7 +3,9 @@ import {
   EgressNotReadyError,
   blockHybridTunnel,
   clearHybridTunnelBlock,
+  failoverHybridTunnel,
   getEgressSnapshot,
+  hybridTunnelBlocked,
   recordTunnelOutcome,
   resetEgressSnapshot,
   resetHybridMetrics,
@@ -42,6 +44,24 @@ const warpReady: EgressSnapshot = {
 }
 const warpStarting: EgressSnapshot = { mode: "warp", phase: "starting", step: "Starting WARP" }
 const warpFailed: EgressSnapshot = { mode: "warp", phase: "failed", step: "trace", error: "warp=off" }
+const psiphonReady: EgressSnapshot = {
+  mode: "hybrid",
+  phase: "ready",
+  exitIp: "192.0.2.10",
+  psiphon: { httpUrl: "http://127.0.0.1:44001", exitIp: "192.0.2.10", port: 44001, region: "US" },
+}
+const lanternReady: EgressSnapshot = {
+  mode: "hybrid",
+  phase: "ready",
+  exitIp: "192.0.2.20",
+  lantern: {
+    httpUrl: "http://127.0.0.1:44003",
+    socksUrl: "socks5://127.0.0.1:44002",
+    exitIp: "192.0.2.20",
+    httpPort: 44003,
+    socksPort: 44002,
+  },
+}
 const torReady: EgressSnapshot = {
   mode: "tor",
   phase: "active",
@@ -572,8 +592,76 @@ describe("hybrid dual WARP/Tor routing", () => {
     expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true }, now + 200)).toBe("warp")
   })
 
+  test("fails over across WARP, Psiphon, Lantern, and Tor in order as routes become blocked", () => {
+    const hybridAll: EgressSnapshot = {
+      ...hybridBoth,
+      psiphon: psiphonReady.psiphon,
+      lantern: lanternReady.lantern,
+    }
+    const now = Date.now()
+    const available = { warp: true, psiphon: true, lantern: true, tor: true }
+    expect(selectHybridTunnel("opencode.ai", available, now)).toBe("warp")
+    blockHybridTunnel("warp", "opencode.ai", 60_000, now)
+    expect(selectHybridTunnel("opencode.ai", available, now + 1)).toBe("psiphon")
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1/chat/completions", hybridAll)).toMatchObject({
+      route: "psiphon",
+      reason: "selected",
+    })
+    blockHybridTunnel("psiphon", "opencode.ai", 60_000, now)
+    expect(selectHybridTunnel("opencode.ai", available, now + 1)).toBe("lantern")
+    blockHybridTunnel("lantern", "opencode.ai", 60_000, now)
+    expect(selectHybridTunnel("opencode.ai", available, now + 1)).toBe("tor")
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1/chat/completions", hybridAll)).toMatchObject({
+      route: "tor",
+      reason: "selected",
+    })
+    // Non-opencode hosts never use Tor, so they stay on another tunnel.
+    expect(decideRoute("hybrid", "https://api.kilo.ai/v1/chat", hybridAll).route).not.toBe("tor")
+  })
+
+  test("routes through Psiphon or Lantern when only that tunnel is available", () => {
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1/chat/completions", psiphonReady)).toMatchObject({
+      route: "psiphon",
+      reason: "selected",
+      needsTunnel: true,
+    })
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1/chat/completions", lanternReady)).toMatchObject({
+      route: "lantern",
+      reason: "selected",
+      needsTunnel: true,
+    })
+    expect(decideRoute("hybrid", "https://api.kilo.ai/v1/chat", psiphonReady)).toMatchObject({
+      route: "psiphon",
+      reason: "selected",
+    })
+    expect(decideRoute("hybrid", "https://api.kilo.ai/v1/chat", lanternReady)).toMatchObject({
+      route: "lantern",
+      reason: "selected",
+    })
+  })
+
+  test("failoverHybridTunnel uses the availability set and lifts other available tunnels", () => {
+    const now = 200_000
+    blockHybridTunnel("psiphon", "opencode.ai", 60_000, now)
+    const next = failoverHybridTunnel("warp", "opencode.ai", 60_000, now, {
+      warp: true,
+      psiphon: true,
+      lantern: false,
+      tor: true,
+    })
+    expect(next).toBe("psiphon")
+    expect(hybridTunnelBlocked("warp", "opencode.ai", now + 1)).toBe(true)
+    expect(hybridTunnelBlocked("psiphon", "opencode.ai", now + 1)).toBe(false)
+    // Legacy call without an availability set keeps the WARP <-> Tor swap.
+    expect(failoverHybridTunnel("warp", "other.host", 60_000, now)).toBe("tor")
+    expect(failoverHybridTunnel("tor", "other.host", 60_000, now)).toBe("warp")
+    expect(failoverHybridTunnel("psiphon", "other.host", 60_000, now, { psiphon: true, lantern: true })).toBe("lantern")
+  })
+
   test("routeUsesEgress recognizes hybrid per-request tunnel routes and rejects Direct", () => {
     expect(routeUsesEgress("hybrid", { route: "warp" })).toBe(true)
+    expect(routeUsesEgress("hybrid", { route: "psiphon" })).toBe(true)
+    expect(routeUsesEgress("hybrid", { route: "lantern" })).toBe(true)
     expect(routeUsesEgress("hybrid", { route: "tor" })).toBe(true)
     expect(routeUsesEgress("hybrid", { route: "direct" })).toBe(false)
     expect(routeUsesEgress("warp", { route: "warp" })).toBe(true)

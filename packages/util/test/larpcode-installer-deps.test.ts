@@ -50,7 +50,7 @@ describe("installer dependency pins", () => {
   test.each(targets)("$target uses the runtime manifest URLs, hashes, and licenses", ({ target, platform, arch }) => {
     const pins = installerDepsPins(target)
     expect(pins.target).toBe(target)
-    for (const id of ["wireproxy", "wgcf", "usque", "tor", "impersonate"] as EgressDependencyID[]) {
+    for (const id of ["wireproxy", "wgcf", "usque", "tor", "impersonate"] as const) {
       expect(resolveAsset(id, platform, arch)).toEqual(pins[id])
     }
     expect(pins.licenses).toEqual(DEPENDENCY_LICENSES)

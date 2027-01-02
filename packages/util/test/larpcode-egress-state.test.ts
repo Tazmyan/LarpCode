@@ -171,6 +171,75 @@ describe("egress snapshot registry", () => {
     expect(clientDescriptor({ mode: "direct", phase: "off", warp: warpSnapshot.warp }).ready).toBe(false)
   })
 
+  test("projects Psiphon and Lantern endpoints without credentials and exposes them only in Hybrid", () => {
+    const hybrid: EgressSnapshot = {
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: "192.0.2.10",
+      warp: warpSnapshot.warp,
+      psiphon: { httpUrl: "http://psuser:pspass@127.0.0.1:44001", exitIp: "192.0.2.10", port: 44001, region: "US" },
+      lantern: {
+        httpUrl: "http://lanuser:lanpass@127.0.0.1:44003",
+        socksUrl: "socks5://lanuser:lanpass@127.0.0.1:44002",
+        exitIp: "192.0.2.20",
+        httpPort: 44003,
+        socksPort: 44002,
+        server: "us-1",
+      },
+    }
+    const state = publicEgressState(hybrid)
+    expect(state.psiphon).toEqual({ host: "127.0.0.1", port: 44001, ready: true })
+    expect(state.lantern).toEqual({ host: "127.0.0.1", port: 44003, socksPort: 44002, ready: true })
+    const serialized = JSON.stringify(state)
+    expect(serialized).not.toContain("psuser")
+    expect(serialized).not.toContain("pspass")
+    expect(serialized).not.toContain("lanuser")
+    expect(serialized).not.toContain("lanpass")
+
+    const descriptor = clientDescriptor(hybrid)
+    expect(descriptor.psiphon).toEqual({ httpUrl: "http://psuser:pspass@127.0.0.1:44001" })
+    expect(descriptor.lantern).toEqual({
+      httpUrl: "http://lanuser:lanpass@127.0.0.1:44003",
+      socksUrl: "socks5://lanuser:lanpass@127.0.0.1:44002",
+    })
+    const warpDescriptor = clientDescriptor({ ...hybrid, mode: "warp" })
+    expect(warpDescriptor.psiphon).toBeUndefined()
+    expect(warpDescriptor.lantern).toBeUndefined()
+  })
+
+  test("attributes Hybrid requests to the Psiphon or Lantern tunnel that served them", () => {
+    setEgressSnapshot({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: "192.0.2.10",
+      warp: { httpUrl: "http://u:p@127.0.0.1:41001", exitIp: "203.0.113.20" },
+      psiphon: { httpUrl: "http://127.0.0.1:44001", exitIp: "192.0.2.10", port: 44001 },
+      lantern: { httpUrl: "http://127.0.0.1:44003", exitIp: "192.0.2.20", httpPort: 44003 },
+      tor: { socksUrl: "socks5://127.0.0.1:42001", httpUrl: "http://127.0.0.1:42003", controlPort: 42002, exitIp: "198.51.100.30" },
+    })
+    const psiphon = markEgressRequest("psiphon", "opencode.ai", "selected", { status: 200 })
+    expect(psiphon).toMatchObject({
+      phase: "active",
+      exitIp: "192.0.2.10",
+      lastRequest: { host: "opencode.ai", route: "psiphon", status: 200 },
+    })
+    expect(psiphon.requestLog?.[0]).toMatchObject({ route: "psiphon", ip: "192.0.2.10" })
+    expect(psiphon.ipUsage?.find((entry) => entry.ip === "192.0.2.10")).toBeDefined()
+    expect(psiphon.ipUsage?.find((entry) => entry.ip === "203.0.113.20")).toBeUndefined()
+
+    const lantern = markEgressRequest("lantern", "opencode.ai", "selected", { status: 200 })
+    expect(lantern).toMatchObject({
+      exitIp: "192.0.2.20",
+      lastRequest: { host: "opencode.ai", route: "lantern", status: 200 },
+    })
+    expect(lantern.requestLog?.[0]).toMatchObject({ route: "lantern", ip: "192.0.2.20" })
+    expect(lantern.ipUsage?.find((entry) => entry.ip === "192.0.2.20")).toBeDefined()
+
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.20" })
+    expect(markEgressRequest("psiphon", "opencode.ai")).toMatchObject({ mode: "warp", phase: "ready" })
+    expect(getEgressSnapshot().lastRequest).toBeUndefined()
+  })
+
   test("active is entered only after a model request through the ready matching tunnel", () => {
     setEgressSnapshot(warpSnapshot)
     expect(markEgressRequest("direct", "api.kilo.ai")).toMatchObject({ phase: "ready" })

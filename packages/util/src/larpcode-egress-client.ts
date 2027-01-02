@@ -91,6 +91,16 @@ export function applyClientDescriptor(descriptor: EgressClientDescriptor): void 
             exitIp: descriptor.exitIp,
           }
         : undefined,
+      psiphon: descriptor.psiphon?.httpUrl
+        ? { httpUrl: descriptor.psiphon.httpUrl, ...(descriptor.exitIp ? { exitIp: descriptor.exitIp } : {}) }
+        : undefined,
+      lantern: descriptor.lantern?.httpUrl
+        ? {
+            httpUrl: descriptor.lantern.httpUrl,
+            ...(descriptor.lantern.socksUrl ? { socksUrl: descriptor.lantern.socksUrl } : {}),
+            ...(descriptor.exitIp ? { exitIp: descriptor.exitIp } : {}),
+          }
+        : undefined,
       proxy: descriptor.proxy?.httpUrl
         ? { httpUrl: descriptor.proxy.httpUrl, ...(descriptor.exitIp ? { exitIp: descriptor.exitIp } : {}) }
         : undefined,
@@ -168,6 +178,20 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
                 : undefined,
           }
         : undefined,
+    psiphon:
+      record.psiphon && typeof record.psiphon === "object"
+        ? { httpUrl: String((record.psiphon as Record<string, unknown>).httpUrl ?? "") }
+        : undefined,
+    lantern:
+      record.lantern && typeof record.lantern === "object"
+        ? {
+            httpUrl: String((record.lantern as Record<string, unknown>).httpUrl ?? ""),
+            socksUrl:
+              typeof (record.lantern as Record<string, unknown>).socksUrl === "string"
+                ? String((record.lantern as Record<string, unknown>).socksUrl)
+                : undefined,
+          }
+        : undefined,
     proxy:
       record.proxy && typeof record.proxy === "object"
         ? { httpUrl: String((record.proxy as Record<string, unknown>).httpUrl ?? "") }
@@ -175,12 +199,19 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
   }
   const hasWarpEndpoint = Boolean(descriptor.warp?.httpUrl)
   const hasTorEndpoint = Boolean(descriptor.tor?.socksUrl && descriptor.tor?.httpUrl)
+  const hasPsiphonEndpoint = Boolean(descriptor.psiphon?.httpUrl)
+  const hasLanternEndpoint = Boolean(descriptor.lantern?.httpUrl)
   const hasProxyEndpoint = Boolean(descriptor.proxy?.httpUrl)
   if (
     (descriptor.mode === "warp" && descriptor.ready && !hasWarpEndpoint) ||
     (descriptor.mode === "tor" && descriptor.ready && !hasTorEndpoint) ||
     (descriptor.mode === "proxy" && descriptor.ready && !hasProxyEndpoint) ||
-    (descriptor.mode === "hybrid" && descriptor.ready && !hasWarpEndpoint && !hasTorEndpoint)
+    (descriptor.mode === "hybrid" &&
+      descriptor.ready &&
+      !hasWarpEndpoint &&
+      !hasTorEndpoint &&
+      !hasPsiphonEndpoint &&
+      !hasLanternEndpoint)
   ) {
     return failClosed("egress descriptor was missing its proxy endpoint", descriptor.mode)
   }

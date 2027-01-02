@@ -283,6 +283,8 @@ describe("curl-impersonate resolution", () => {
       "wgcf",
       "usque",
       "tor",
+      "psiphon",
+      "lantern",
       "impersonate",
     ])
     let impersonate = report.dependencies.find((dependency) => dependency.id === "impersonate")!

@@ -41,7 +41,7 @@ const sourceNote = (source: LarpcodeSettingSource | undefined) =>
   source === "env" ? " The environment overrides the saved value." : ""
 
 const egressName = (mode: LarpcodeEgress) =>
-  mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid (WARP/Tor)" : "Direct"
+  mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid (Auto)" : "Direct"
 
 const warpProtocolLabel = (protocol: LarpcodeWarpProtocol) =>
   protocol === "wireguard" ? "WireGuard" : "MASQUE"
@@ -57,7 +57,7 @@ const egressScope = (mode: LarpcodeEgress) =>
     : mode === "warp"
       ? "All LarpCode requests use WARP. Other apps are not affected. Stops when LarpCode closes."
       : mode === "hybrid"
-        ? "Runs WARP and Tor together. WARP carries traffic while Tor stays available as a failover for opencode.ai."
+        ? "Auto-selects among available tunnels: WARP, Psiphon, Lantern, and Tor, with failover for opencode.ai."
         : "Only opencode.ai requests use Tor. Other LarpCode traffic is direct."
 
 const matchesModel = (profile: LarpcodeProfile, model: { providerID: string; modelID: string } | undefined) => {
@@ -274,7 +274,7 @@ export function DialogLarpcodeSettings() {
             : mode === "warp"
               ? `Set up Cloudflare WARP (${warpProtocolLabel(protocol)})`
               : mode === "hybrid"
-                ? `Set up Hybrid (WARP + Tor, ${warpProtocolLabel(protocol)})`
+                ? `Set up Hybrid (Auto, ${warpProtocolLabel(protocol)})`
                 : "Set up Tor",
           category: "Network",
           value: "egressSetup",
@@ -286,7 +286,7 @@ export function DialogLarpcodeSettings() {
                 mode === "warp"
                   ? `WARP (${warpProtocolLabel(protocol)})`
                   : mode === "hybrid"
-                    ? `Hybrid (WARP + Tor, ${warpProtocolLabel(protocol)})`
+                    ? `Hybrid (Auto, ${warpProtocolLabel(protocol)})`
                     : "Tor"
               } tunnel again and verify it is ready.`,
           keywords: "setup install retry network tunnel dependencies masque wireguard usque hybrid",
@@ -303,14 +303,14 @@ export function DialogLarpcodeSettings() {
           open: true,
         },
         {
-          title: mode === "warp" ? "Rotate IP" : mode === "hybrid" ? "Rotate both" : "Rotate circuit",
+          title: mode === "warp" ? "Rotate IP" : mode === "hybrid" ? "Rotate all" : "Rotate circuit",
           category: "Network",
           value: "egressRotate",
           description:
             mode === "warp"
               ? "Generate a new WARP identity and verify the new exit IP."
               : mode === "hybrid"
-                ? "Rotate the WARP identity and Tor circuit, then verify the new exit IPs."
+                ? "Rotate each running Hybrid tunnel (WARP, Psiphon, Lantern, Tor) and verify the new exit IPs."
                 : "Ask Tor for a new circuit and verify the new exit IP.",
           keywords: "rotate change ip circuit neonnym network tunnel",
           footer: "run",
@@ -417,7 +417,7 @@ export function DialogLarpcodeSettings() {
       category: "Usage",
       value: "resetUsage",
       description:
-        "Clear local usage totals and free-limit cooldowns. Rotates WARP, Tor, or both when selected. Sessions are kept.",
+        "Clear local usage totals and free-limit cooldowns. Rotates the selected tunnel or every Hybrid tunnel. Sessions are kept.",
       keywords: "reset usage limits counters spend cooldown",
       footer: "reset",
       open: true,

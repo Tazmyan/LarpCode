@@ -56,6 +56,6 @@ test("describe egress state mentions mode, phase, ip, and failures", () => {
     "Tor: failed · bootstrap timeout",
   )
   expect(describeEgressState({ mode: "hybrid", phase: "ready", exitIp: "203.0.113.5" })).toBe(
-    "Hybrid (WARP + Tor): ready · exit IP 203.0.113.5",
+    "Hybrid (Auto): ready · exit IP 203.0.113.5",
   )
 })

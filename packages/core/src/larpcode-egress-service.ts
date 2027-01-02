@@ -32,6 +32,7 @@ import {
   type EgressPhase,
   type EgressSnapshot,
   type PublicEgressState,
+  type RouteMode,
   type RouteReason,
   type RotationHistoryEntry,
 } from "@opencode/util/larpcode-egress-state"
@@ -87,6 +88,20 @@ import {
   torStateDir,
   type TorTunnel,
 } from "./larpcode-tor.js"
+import {
+  probePsiphonExit,
+  rotatePsiphon,
+  setupPsiphon,
+  stopPsiphon,
+  type PsiphonTunnel,
+} from "./larpcode-psiphon.js"
+import {
+  probeLanternExit,
+  rotateLantern,
+  setupLantern,
+  stopLantern,
+  type LanternTunnel,
+} from "./larpcode-lantern.js"
 
 export type Egress = EgressMode
 
@@ -101,7 +116,7 @@ export type RotationOutcome = {
   readonly retryAfterMs?: number
   readonly logTail?: string[]
   /** Hybrid only: the tunnel that will actually serve opencode.ai after this rotation. */
-  readonly servingTunnel?: "warp" | "tor"
+  readonly servingTunnel?: "warp" | "psiphon" | "lantern" | "tor"
 }
 
 export type EgressProbeResult = {
@@ -141,7 +156,7 @@ export type RoutePreview = {
   readonly url: string
   readonly host?: string
   readonly mode: EgressMode
-  readonly route?: EgressMode
+  readonly route?: RouteMode
   readonly reason?: RouteReason
   readonly needsTunnel?: boolean
   readonly transport?: string
@@ -159,6 +174,8 @@ let started = false
 let activeWarp: WarpTunnel | undefined
 let activeWarpProtocol: WarpProtocol | undefined
 let activeTor: TorTunnel | undefined
+let activePsiphon: PsiphonTunnel | undefined
+let activeLantern: LanternTunnel | undefined
 type ActiveProxy = {
   readonly bridge: ProxyBridge
   readonly upstream: string
@@ -186,7 +203,7 @@ let activeRun: Promise<unknown> | undefined
 const operationTokens = new Set<OperationToken>()
 let watchdogTimer: ReturnType<typeof setInterval> | undefined
 let watchdogFailures = 0
-const watchdogTunnelFailures = { warp: 0, tor: 0 }
+const watchdogTunnelFailures = { warp: 0, tor: 0, psiphon: 0, lantern: 0 }
 /** Registration-cooldown window already bypassed by an automatic recovery turn. */
 const recoveryBackoffBypass = new Map<string, string>()
 let watchdogMode: EgressMode | undefined
@@ -219,6 +236,14 @@ const defaultOperations = {
   stopTor,
   rotateTor,
   probeTorExit,
+  setupPsiphon,
+  stopPsiphon,
+  rotatePsiphon,
+  probePsiphonExit,
+  setupLantern,
+  stopLantern,
+  rotateLantern,
+  probeLanternExit,
 }
 
 /** Guidance shown when MASQUE identities are limited; never a Tor fallback. */
@@ -281,6 +306,8 @@ function resetWatchdogProgress(): void {
   watchdogFailures = 0
   watchdogTunnelFailures.warp = 0
   watchdogTunnelFailures.tor = 0
+  watchdogTunnelFailures.psiphon = 0
+  watchdogTunnelFailures.lantern = 0
   watchdogMode = undefined
   watchdogKey = undefined
   watchdogKeySince = 0
@@ -796,7 +823,7 @@ export function readinessEgress(): EgressReadiness {
               mode === "warp"
                 ? " · WARP on"
                 : mode === "hybrid"
-                  ? " · Hybrid (WARP + Tor)"
+                  ? " · Hybrid (Auto)"
                   : mode === "proxy"
                     ? " · Custom proxy"
                     : " · Tor circuit"
@@ -911,6 +938,42 @@ function warpSnapshotEndpoint(tunnel: WarpTunnel) {
   }
 }
 
+function torSnapshotEndpoint(tunnel: TorTunnel) {
+  return {
+    socksUrl: tunnel.socksUrl,
+    httpUrl: tunnel.httpUrl,
+    httpPort: tunnel.httpPort,
+    controlPort: tunnel.controlPort,
+    exitIp: tunnel.exitIp,
+  }
+}
+
+function psiphonSnapshotEndpoint(tunnel: PsiphonTunnel) {
+  return {
+    httpUrl: tunnel.httpUrl,
+    exitIp: tunnel.exitIp,
+    port: tunnel.httpPort,
+    ...(tunnel.region ? { region: tunnel.region } : {}),
+    ...(tunnel.usingApp ? { usingApp: true } : {}),
+  }
+}
+
+function lanternSnapshotEndpoint(tunnel: LanternTunnel) {
+  return {
+    httpUrl: tunnel.httpUrl,
+    ...(tunnel.socksUrl ? { socksUrl: tunnel.socksUrl } : {}),
+    exitIp: tunnel.exitIp,
+    httpPort: tunnel.httpPort,
+    ...(tunnel.socksPort ? { socksPort: tunnel.socksPort } : {}),
+    ...(tunnel.server ? { server: tunnel.server } : {}),
+    ...(tunnel.usingApp ? { usingApp: true } : {}),
+  }
+}
+
+function optionalTunnelUnavailable(error: string): boolean {
+  return /is not running|is not installed|is not connected|not found|not available/i.test(error)
+}
+
 export function getEgressState(): PublicEgressState {
   return publicEgressState(getEgressSnapshot())
 }
@@ -966,6 +1029,8 @@ async function stopActive(options: { keepTor?: boolean } = {}): Promise<void> {
   activeWarp = undefined
   activeWarpProtocol = undefined
   if (!options.keepTor) activeTor = undefined
+  activePsiphon = undefined
+  activeLantern = undefined
   const proxy = activeProxy
   activeProxy = undefined
   if (proxy) {
@@ -992,6 +1057,16 @@ async function stopActive(options: { keepTor?: boolean } = {}): Promise<void> {
     } catch (error) {
       errors.push(`Tor stop failed: ${errorMessage(error)}`)
     }
+  }
+  try {
+    await operations.stopPsiphon(owner)
+  } catch (error) {
+    errors.push(`Psiphon stop failed: ${errorMessage(error)}`)
+  }
+  try {
+    await operations.stopLantern(owner)
+  } catch (error) {
+    errors.push(`Lantern stop failed: ${errorMessage(error)}`)
   }
   if (errors.length > 0) throw new Error(errors.join("; "))
 }
@@ -1198,7 +1273,7 @@ async function applyModeLocked(
     setEgressSnapshot({
       mode: "hybrid",
       phase: "starting",
-      step: "Starting Hybrid (WARP + Tor)",
+      step: "Starting Hybrid (Auto)",
       error: undefined,
       installing: undefined,
       ...carried,
@@ -1210,21 +1285,29 @@ async function applyModeLocked(
       activeWarp = undefined
       activeWarpProtocol = undefined
       activeTor = undefined
-      await Promise.allSettled([stop(egressOwner()), operations.stopTor(egressOwner())])
+      activePsiphon = undefined
+      activeLantern = undefined
+      await Promise.allSettled([
+        stop(egressOwner()),
+        operations.stopTor(egressOwner()),
+        operations.stopPsiphon(egressOwner()),
+        operations.stopLantern(egressOwner()),
+      ])
+    }
+    const onInstalling = (info: { id: string; name: string; version: string } | undefined) => {
+      if (isCancelled(token)) return
+      updateEgressSnapshot((current) => ({
+        ...current,
+        installing: info,
+        step: info ? `Installing ${info.name} ${info.version}` : current.step,
+      }))
     }
     const setupWarpFn = protocol === "masque" ? operations.setupMasque : operations.setupWarp
     try {
       const warpRes = await setupWarpFn({
         owner: egressOwner(),
         log: (line) => writeDiag(line),
-        onInstalling: (info) => {
-          if (isCancelled(token)) return
-          updateEgressSnapshot((current) => ({
-            ...current,
-            installing: info,
-            step: info ? `Installing ${info.name} ${info.version}` : current.step,
-          }))
-        },
+        onInstalling,
         cancelled: () => isCancelled(token),
         maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
       })
@@ -1255,65 +1338,109 @@ async function applyModeLocked(
       await cleanupCancelled()
       return cancelledOperation("hybrid")
     }
-    // Reuse the supervised Tor daemon across Tor/WARP/Hybrid switches.
-    if (!activeTor) {
+    // Start the remaining available tunnels together so one slow bootstrap
+    // does not delay the others. Tor reuses its warm daemon across switches.
+    const settle = async <T,>(task: () => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; error: unknown }> => {
       try {
-        const torRes = await operations.setupTor({
+        return { ok: true, value: await task() }
+      } catch (error) {
+        return { ok: false, error }
+      }
+    }
+    const [torSettled, psiphonSettled, lanternSettled] = await Promise.all([
+      activeTor
+        ? Promise.resolve(undefined)
+        : settle(() =>
+            operations.setupTor({
+              owner: egressOwner(),
+              log: (line) => writeDiag(line),
+              onInstalling,
+              cancelled: () => isCancelled(token),
+            }),
+          ),
+      settle(() =>
+        operations.setupPsiphon({
           owner: egressOwner(),
           log: (line) => writeDiag(line),
-          onInstalling: (info) => {
-            if (isCancelled(token)) return
-            updateEgressSnapshot((current) => ({
-              ...current,
-              installing: info,
-              step: info ? `Installing ${info.name} ${info.version}` : current.step,
-            }))
-          },
+          onInstalling,
           cancelled: () => isCancelled(token),
-        })
-        if (isCancelled(token) || (!torRes.ok && torRes.step === "cancelled")) {
-          await cleanupCancelled()
-          return cancelledOperation("hybrid")
-        }
+        }),
+      ),
+      settle(() =>
+        operations.setupLantern({
+          owner: egressOwner(),
+          log: (line) => writeDiag(line),
+          cancelled: () => isCancelled(token),
+        }),
+      ),
+    ])
+    if (isCancelled(token)) {
+      await cleanupCancelled()
+      return cancelledOperation("hybrid")
+    }
+    if (torSettled) {
+      if (!torSettled.ok) {
+        activeTor = undefined
+        errors.push(`Tor: ${errorMessage(torSettled.error)}`)
+      } else {
+        const torRes = torSettled.value
         if (torRes.ok) {
           activeTor = torRes.tunnel
         } else {
           activeTor = undefined
           errors.push(`Tor: ${torRes.error}`)
         }
-      } catch (error) {
-        activeTor = undefined
-        if (isCancelled(token)) {
-          await cleanupCancelled()
-          return cancelledOperation("hybrid")
-        }
-        errors.push(`Tor: ${errorMessage(error)}`)
       }
+    }
+    if (psiphonSettled.ok) {
+      const res = psiphonSettled.value
+      if (res.ok) {
+        activePsiphon = res.tunnel
+      } else if (!optionalTunnelUnavailable(res.error)) {
+        activePsiphon = undefined
+        errors.push(`Psiphon: ${res.error}`)
+        writeDiag(`[egress] hybrid psiphon setup failed step=${res.step} error=${res.error}`)
+      } else {
+        writeDiag(`[egress] hybrid psiphon unavailable: ${res.error}`)
+      }
+    } else {
+      errors.push(`Psiphon: ${errorMessage(psiphonSettled.error)}`)
+    }
+    if (lanternSettled.ok) {
+      const res = lanternSettled.value
+      if (res.ok) {
+        activeLantern = res.tunnel
+      } else if (!optionalTunnelUnavailable(res.error)) {
+        activeLantern = undefined
+        errors.push(`Lantern: ${res.error}`)
+        writeDiag(`[egress] hybrid lantern setup failed step=${res.step} error=${res.error}`)
+      } else {
+        writeDiag(`[egress] hybrid lantern unavailable: ${res.error}`)
+      }
+    } else {
+      errors.push(`Lantern: ${errorMessage(lanternSettled.error)}`)
     }
     if (isCancelled(token)) {
       await cleanupCancelled()
       return cancelledOperation("hybrid")
     }
-    if (!activeWarp && !activeTor) {
-      return failedOperation("hybrid", "startup", errors.join("; ") || "Both WARP and Tor failed to start", carried)
+    if (!activeWarp && !activeTor && !activePsiphon && !activeLantern) {
+      return failedOperation(
+        "hybrid",
+        "startup",
+        errors.join("; ") || "All Hybrid tunnels failed to start",
+        carried,
+      )
     }
     if (!options.preserveRecovery) clearWarpRecovery(true)
     setEgressSnapshot({
       mode: "hybrid",
       phase: "ready",
       ...(activeWarp ? { warp: warpSnapshotEndpoint(activeWarp) } : {}),
-      ...(activeTor
-        ? {
-            tor: {
-              socksUrl: activeTor.socksUrl,
-              httpUrl: activeTor.httpUrl,
-              httpPort: activeTor.httpPort,
-              controlPort: activeTor.controlPort,
-              exitIp: activeTor.exitIp,
-            },
-          }
-        : {}),
-      exitIp: activeWarp?.exitIp ?? activeTor?.exitIp,
+      ...(activeTor ? { tor: torSnapshotEndpoint(activeTor) } : {}),
+      ...(activePsiphon ? { psiphon: psiphonSnapshotEndpoint(activePsiphon) } : {}),
+      ...(activeLantern ? { lantern: lanternSnapshotEndpoint(activeLantern) } : {}),
+      exitIp: activeWarp?.exitIp ?? activePsiphon?.exitIp ?? activeLantern?.exitIp ?? activeTor?.exitIp,
       verifiedAt: Date.now(),
       step: undefined,
       error: errors.length > 0 ? errors.join("; ") : undefined,
@@ -1321,7 +1448,9 @@ async function applyModeLocked(
       installing: undefined,
       ...carried,
     })
-    if (!activeWarp && activeTor) scheduleWarpRecovery(options.preserveRecovery ? "recovery" : "startup")
+    if (!activeWarp && (activeTor || activePsiphon || activeLantern)) {
+      scheduleWarpRecovery(options.preserveRecovery ? "recovery" : "startup")
+    }
     return { ok: true, state: getEgressState() }
   }
 
@@ -1634,7 +1763,7 @@ export function stopEgressWatchdog(): void {
 }
 
 type WatchdogTunnel = {
-  readonly mode: "warp" | "tor"
+  readonly mode: "warp" | "tor" | "psiphon" | "lantern"
   readonly tunnelSeq: number
   readonly protocol?: WarpProtocol
   readonly httpUrl?: string
@@ -1667,8 +1796,13 @@ function watchdogTunnelFromSnapshot(snapshot: EgressSnapshot): WatchdogTunnel | 
   }
   if (snapshot.mode === "tor" || snapshot.mode === "hybrid") {
     const tor = activeTor ?? parseTorFromSnapshot(snapshot)
-    if (!tor) return undefined
-    return { mode: "tor", tunnelSeq: tunnelRequests, socksPort: tor.socksPort }
+    if (tor) return { mode: "tor", tunnelSeq: tunnelRequests, socksPort: tor.socksPort }
+  }
+  if (snapshot.mode === "hybrid") {
+    const psiphon = activePsiphon?.httpUrl ?? snapshot.psiphon?.httpUrl
+    if (psiphon) return { mode: "psiphon", tunnelSeq: tunnelRequests, httpUrl: psiphon }
+    const lantern = activeLantern?.httpUrl ?? snapshot.lantern?.httpUrl
+    if (lantern) return { mode: "lantern", tunnelSeq: tunnelRequests, httpUrl: lantern }
   }
   return undefined
 }
@@ -1686,8 +1820,14 @@ function matchesWatchdogTunnel(captured: WatchdogTunnel, snapshot: EgressSnapsho
     const socksPort = activeWarp?.socksPort ?? snapshotPort(socksUrl)
     return socksPort === captured.socksPort
   }
-  const tor = activeTor ?? parseTorFromSnapshot(snapshot)
-  return tor?.socksPort === captured.socksPort
+  if (captured.mode === "tor") {
+    const tor = activeTor ?? parseTorFromSnapshot(snapshot)
+    return tor?.socksPort === captured.socksPort
+  }
+  if (captured.mode === "psiphon") {
+    return (activePsiphon?.httpUrl ?? snapshot.psiphon?.httpUrl) === captured.httpUrl
+  }
+  return (activeLantern?.httpUrl ?? snapshot.lantern?.httpUrl) === captured.httpUrl
 }
 
 /**
@@ -1711,9 +1851,21 @@ function scheduleWatchdogFailure(captured: WatchdogTunnel, error: string, detail
         } catch {
           /* watchdog cleanup is best effort */
         }
-      } else {
+      } else if (captured.mode === "tor") {
         try {
           await operations.stopTor(egressOwner())
+        } catch {
+          /* watchdog cleanup is best effort */
+        }
+      } else if (captured.mode === "psiphon") {
+        try {
+          await operations.stopPsiphon(egressOwner())
+        } catch {
+          /* watchdog cleanup is best effort */
+        }
+      } else {
+        try {
+          await operations.stopLantern(egressOwner())
         } catch {
           /* watchdog cleanup is best effort */
         }
@@ -1728,7 +1880,9 @@ function scheduleWatchdogFailure(captured: WatchdogTunnel, error: string, detail
           applied = true
           const hasWarp = captured.mode === "warp" ? false : Boolean(activeWarp || snap.warp?.httpUrl)
           const hasTor = captured.mode === "tor" ? false : Boolean(activeTor || snap.tor?.socksUrl)
-          if (!hasWarp && !hasTor) {
+          const hasPsiphon = captured.mode === "psiphon" ? false : Boolean(activePsiphon || snap.psiphon?.httpUrl)
+          const hasLantern = captured.mode === "lantern" ? false : Boolean(activeLantern || snap.lantern?.httpUrl)
+          if (!hasWarp && !hasTor && !hasPsiphon && !hasLantern) {
             return {
               ...snap,
               phase: "failed",
@@ -1738,20 +1892,30 @@ function scheduleWatchdogFailure(captured: WatchdogTunnel, error: string, detail
             }
           }
           const exitIp =
-            captured.mode === "warp"
-              ? (activeTor?.exitIp ?? snap.tor?.exitIp ?? snap.exitIp)
-              : (activeWarp?.exitIp ?? snap.warp?.exitIp ?? snap.exitIp)
+            hasWarp
+              ? (activeWarp?.exitIp ?? snap.warp?.exitIp ?? snap.exitIp)
+              : hasPsiphon
+                ? (activePsiphon?.exitIp ?? snap.psiphon?.exitIp ?? snap.exitIp)
+                : hasLantern
+                  ? (activeLantern?.exitIp ?? snap.lantern?.exitIp ?? snap.exitIp)
+                  : (activeTor?.exitIp ?? snap.tor?.exitIp ?? snap.exitIp)
           const next = { ...snap, exitIp, error, step: undefined, retryable: undefined }
           if (!hasWarp) next.warp = undefined
           if (!hasTor) next.tor = undefined
+          if (!hasPsiphon) next.psiphon = undefined
+          if (!hasLantern) next.lantern = undefined
           return next
         })
         if (!applied) return
         if (captured.mode === "warp") {
           activeWarp = undefined
           activeWarpProtocol = undefined
-        } else {
+        } else if (captured.mode === "tor") {
           activeTor = undefined
+        } else if (captured.mode === "psiphon") {
+          activePsiphon = undefined
+        } else {
+          activeLantern = undefined
         }
         writeDiag(`[egress] watchdog ${captured.mode} failed in hybrid: ${detail}`)
         if (captured.mode === "warp") scheduleWarpRecovery("watchdog")
@@ -1773,14 +1937,18 @@ function scheduleWatchdogFailure(captured: WatchdogTunnel, error: string, detail
       if (captured.mode === "warp") {
         activeWarp = undefined
         activeWarpProtocol = undefined
-      } else {
+      } else if (captured.mode === "tor") {
         activeTor = undefined
+      } else if (captured.mode === "psiphon") {
+        activePsiphon = undefined
+      } else {
+        activeLantern = undefined
       }
       if (captured.mode === "warp") {
         writeDiag(`[egress] watchdog warp failed: ${detail}`)
         scheduleWarpRecovery("watchdog")
       } else {
-        writeDiag(`[egress] watchdog tor failed: ${detail}`)
+        writeDiag(`[egress] watchdog ${captured.mode} failed: ${detail}`)
       }
     },
     () => undefined,
@@ -1802,11 +1970,19 @@ async function watchdogHybridTick(snapshot: EgressSnapshot): Promise<void> {
   const torCaptured: WatchdogTunnel | undefined = torCurrent
     ? { mode: "tor", tunnelSeq: tunnelRequests, socksPort: torCurrent.socksPort }
     : undefined
-  if (!warpCaptured && !torCaptured) {
+  const psiphonHttp = activePsiphon?.httpUrl ?? snapshot.psiphon?.httpUrl
+  const psiphonCaptured: WatchdogTunnel | undefined = psiphonHttp
+    ? { mode: "psiphon", tunnelSeq: tunnelRequests, httpUrl: psiphonHttp }
+    : undefined
+  const lanternHttp = activeLantern?.httpUrl ?? snapshot.lantern?.httpUrl
+  const lanternCaptured: WatchdogTunnel | undefined = lanternHttp
+    ? { mode: "lantern", tunnelSeq: tunnelRequests, httpUrl: lanternHttp }
+    : undefined
+  if (!warpCaptured && !torCaptured && !psiphonCaptured && !lanternCaptured) {
     resetWatchdogProgress()
     return
   }
-  const key = `hybrid:${tunnelRequests}:${warpCaptured?.httpUrl ?? ""}:${torCaptured?.socksPort ?? ""}`
+  const key = `hybrid:${tunnelRequests}:${warpCaptured?.httpUrl ?? ""}:${torCaptured?.socksPort ?? ""}:${psiphonCaptured?.httpUrl ?? ""}:${lanternCaptured?.httpUrl ?? ""}`
   if (watchdogMode !== "hybrid" || watchdogKey !== key) {
     watchdogMode = "hybrid"
     watchdogKey = key
@@ -1814,6 +1990,8 @@ async function watchdogHybridTick(snapshot: EgressSnapshot): Promise<void> {
     watchdogFailures = 0
     watchdogTunnelFailures.warp = 0
     watchdogTunnelFailures.tor = 0
+    watchdogTunnelFailures.psiphon = 0
+    watchdogTunnelFailures.lantern = 0
   }
   if (warpCaptured) {
     const trace = await probeWarpTrace(warpCaptured.httpUrl!, WATCHDOG_WARP_PROBE_TIMEOUT_MS)
@@ -1891,8 +2069,14 @@ async function watchdogHybridTick(snapshot: EgressSnapshot): Promise<void> {
       return
     }
     watchdogTunnelFailures.tor = 0
-    const warpPresent = Boolean(activeWarp || current.warp?.httpUrl)
-    const nextExitIp = warpPresent ? current.exitIp : proof.ip
+    const torIsPrimary =
+      !activeWarp &&
+      !current.warp?.httpUrl &&
+      !activePsiphon &&
+      !current.psiphon?.httpUrl &&
+      !activeLantern &&
+      !current.lantern?.httpUrl
+    const nextExitIp = torIsPrimary ? proof.ip : current.exitIp
     if (proof.ip !== current.tor?.exitIp || nextExitIp !== current.exitIp) {
       let applied = false
       updateEgressSnapshot((snap) => {
@@ -1910,6 +2094,61 @@ async function watchdogHybridTick(snapshot: EgressSnapshot): Promise<void> {
         writeDiag(`[egress] watchdog hybrid tor ip changed ${current.tor?.exitIp ?? "unknown"} -> ${proof.ip}`)
       }
       if (activeTor) activeTor = { ...activeTor, exitIp: proof.ip }
+    }
+  }
+  for (const captured of [psiphonCaptured, lanternCaptured]) {
+    if (!captured) continue
+    const current = getEgressSnapshot()
+    if (!matchesWatchdogTunnel(captured, current) || current.mode !== "hybrid") continue
+    const label = captured.mode === "psiphon" ? "Psiphon" : "Lantern"
+    const proof =
+      captured.mode === "psiphon"
+        ? await operations.probePsiphonExit(captured.httpUrl!)
+        : await operations.probeLanternExit(captured.httpUrl!)
+    const after = getEgressSnapshot()
+    if (!matchesWatchdogTunnel(captured, after) || after.mode !== "hybrid") continue
+    if (!proof.ok) {
+      watchdogTunnelFailures[captured.mode] += 1
+      writeDiag(
+        `[egress] watchdog hybrid ${captured.mode} probe failed (${watchdogTunnelFailures[captured.mode]}/${WATCHDOG_FAILURE_THRESHOLD}): ${proof.error}`,
+      )
+      if (watchdogTunnelFailures[captured.mode] >= WATCHDOG_FAILURE_THRESHOLD) {
+        watchdogTunnelFailures[captured.mode] = 0
+        await scheduleWatchdogFailure(captured, `${label} health check failed: ${proof.error}`, proof.error)
+      }
+      continue
+    }
+    watchdogTunnelFailures[captured.mode] = 0
+    const oldIp = captured.mode === "psiphon" ? after.psiphon?.exitIp : after.lantern?.exitIp
+    const hasWarp = Boolean(activeWarp || after.warp?.httpUrl)
+    const hasPsiphon = captured.mode === "psiphon" || Boolean(activePsiphon || after.psiphon?.httpUrl)
+    const updatesPrimary =
+      captured.mode === "psiphon" ? !hasWarp : !hasWarp && !hasPsiphon
+    const nextExitIp = updatesPrimary ? proof.ip : after.exitIp
+    if (proof.ip !== oldIp || nextExitIp !== after.exitIp) {
+      let applied = false
+      updateEgressSnapshot((snap) => {
+        if (!matchesWatchdogTunnel(captured, snap)) return snap
+        applied = true
+        const primary = captured.mode === "psiphon" ? snap.psiphon : snap.lantern
+        if (!primary || (primary.exitIp === proof.ip && snap.exitIp === nextExitIp)) return snap
+        if (captured.mode === "psiphon") {
+          return {
+            ...snap,
+            exitIp: updatesPrimary ? proof.ip : snap.exitIp,
+            psiphon: { ...primary, exitIp: proof.ip },
+          }
+        }
+        return {
+          ...snap,
+          exitIp: updatesPrimary ? proof.ip : snap.exitIp,
+          lantern: { ...primary, exitIp: proof.ip },
+        }
+      })
+      if (applied) {
+        if (captured.mode === "psiphon" && activePsiphon) activePsiphon = { ...activePsiphon, exitIp: proof.ip }
+        if (captured.mode === "lantern" && activeLantern) activeLantern = { ...activeLantern, exitIp: proof.ip }
+      }
     }
   }
 }
@@ -2057,7 +2296,7 @@ export async function startEgressService(): Promise<PublicEgressState> {
       mode === "warp"
         ? "Starting WARP"
         : mode === "hybrid"
-          ? "Starting Hybrid (WARP + Tor)"
+          ? "Starting Hybrid (Auto)"
           : mode === "proxy"
             ? "Starting custom proxy"
             : "Starting Tor",
@@ -2201,8 +2440,10 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
           const errors: string[] = []
           const warpHttp = activeWarp?.httpUrl ?? current.warp?.httpUrl
           const tor = activeTor ?? parseTorFromSnapshot(current)
-          if (!warpHttp && !tor) {
-            const error = "Neither WARP nor Tor is running."
+          const psiphonHttp = activePsiphon?.httpUrl ?? current.psiphon?.httpUrl
+          const lanternHttp = activeLantern?.httpUrl ?? current.lantern?.httpUrl
+          if (!warpHttp && !tor && !psiphonHttp && !lanternHttp) {
+            const error = "No Hybrid tunnel is running."
             setEgressSnapshot({
               mode: "hybrid",
               phase: "failed",
@@ -2216,6 +2457,8 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
           }
           let warpIp: string | undefined
           let torIp: string | undefined
+          let psiphonIp: string | undefined
+          let lanternIp: string | undefined
           if (warpHttp) {
             const trace = await operations.waitForWarpTrace(warpHttp, 10_000)
             if (isCancelled(token)) return cancelledOperation("hybrid")
@@ -2264,12 +2507,46 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
               torIp = proof.ip
             }
           }
+          if (psiphonHttp) {
+            const proof = await operations.probePsiphonExit(psiphonHttp)
+            if (isCancelled(token)) return cancelledOperation("hybrid")
+            if (!proof.ok) {
+              activePsiphon = undefined
+              try {
+                await operations.stopPsiphon(egressOwner())
+              } catch (error) {
+                writeDiag(`[egress] test stop Psiphon failed: ${errorMessage(error)}`)
+              }
+              errors.push(`Psiphon: ${proof.error}`)
+            } else {
+              psiphonIp = proof.ip
+            }
+          }
+          if (lanternHttp) {
+            const proof = await operations.probeLanternExit(lanternHttp)
+            if (isCancelled(token)) return cancelledOperation("hybrid")
+            if (!proof.ok) {
+              activeLantern = undefined
+              try {
+                await operations.stopLantern(egressOwner())
+              } catch (error) {
+                writeDiag(`[egress] test stop Lantern failed: ${errorMessage(error)}`)
+              }
+              errors.push(`Lantern: ${proof.error}`)
+            } else {
+              lanternIp = proof.ip
+            }
+          }
           if (isCancelled(token)) return cancelledOperation("hybrid")
           if (warpIp !== undefined && activeWarp) activeWarp = { ...activeWarp, exitIp: warpIp }
           if (torIp !== undefined && activeTor) activeTor = { ...activeTor, exitIp: torIp }
+          if (psiphonIp !== undefined && activePsiphon) activePsiphon = { ...activePsiphon, exitIp: psiphonIp }
+          if (lanternIp !== undefined && activeLantern) activeLantern = { ...activeLantern, exitIp: lanternIp }
           const hasWarp = warpIp !== undefined
+          const hasPsiphon = psiphonIp !== undefined
+          const hasLantern = lanternIp !== undefined
           const hasTor = torIp !== undefined
-          if (!hasWarp && !hasTor) {
+          if (!hasWarp && !hasTor && !hasPsiphon && !hasLantern) {
             const error = errors.join("; ") || "Hybrid health check failed"
             setEgressSnapshot({
               mode: "hybrid",
@@ -2301,19 +2578,33 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
               : hasTor && current.tor
                 ? { ...current.tor, exitIp: torIp }
                 : undefined
+          const psiphonEndpoint =
+            hasPsiphon && activePsiphon
+              ? psiphonSnapshotEndpoint({ ...activePsiphon, exitIp: psiphonIp ?? activePsiphon.exitIp })
+              : hasPsiphon && current.psiphon
+                ? { ...current.psiphon, exitIp: psiphonIp }
+                : undefined
+          const lanternEndpoint =
+            hasLantern && activeLantern
+              ? lanternSnapshotEndpoint({ ...activeLantern, exitIp: lanternIp ?? activeLantern.exitIp })
+              : hasLantern && current.lantern
+                ? { ...current.lantern, exitIp: lanternIp }
+                : undefined
           const updated = setEgressSnapshot({
             mode: "hybrid",
             phase: current.phase === "active" ? "active" : "ready",
             ...(warpEndpoint ? { warp: warpEndpoint } : {}),
             ...(torEndpoint ? { tor: torEndpoint } : {}),
-            exitIp: warpIp ?? torIp,
+            ...(psiphonEndpoint ? { psiphon: psiphonEndpoint } : {}),
+            ...(lanternEndpoint ? { lantern: lanternEndpoint } : {}),
+            exitIp: warpIp ?? psiphonIp ?? lanternIp ?? torIp,
             verifiedAt: now,
             step: undefined,
             error: errors.length > 0 ? errors.join("; ") : undefined,
             retryable: undefined,
             ...carried,
           })
-          if (!hasWarp && hasTor) scheduleWarpRecovery("test")
+          if (!hasWarp && (hasTor || hasPsiphon || hasLantern)) scheduleWarpRecovery("test")
           const probe = target ? await probeTarget(target) : undefined
           if (isCancelled(token)) return cancelledOperation("hybrid")
           if (probe && !probe.ok) {
@@ -2705,7 +2996,7 @@ export async function rotateEgress(
       if (mode === "warp" || mode === "hybrid") {
         const warpDir = warpStateDir(egressOwner())
         const backoff = registrationBackoffRemaining(warpDir)
-        if (backoff > 0 && mode === "hybrid" && activeTor) {
+        if (backoff > 0 && mode === "hybrid" && (activeTor || activePsiphon || activeLantern)) {
           // WARP registration is cooling down in hybrid mode: rotate the healthy
           // Tor fallback instead of failing or waiting, and never consume the
           // recovery bypass. The live WARP tunnel (if any) stays untouched.
@@ -2738,7 +3029,7 @@ export async function rotateEgress(
               warpProtocol === "masque"
                 ? "You can switch the WARP protocol to WireGuard in Network settings, or use Direct."
                 : mode === "hybrid"
-                  ? "You can rotate Tor or switch to Direct."
+                  ? "You can rotate another Hybrid tunnel or switch to Direct."
                   : "You can use Tor or Direct."
             const outcome = rotationFailure(
               mode,
@@ -2843,22 +3134,55 @@ export async function rotateEgress(
       const subSteps = [...steps]
       const warpBefore = activeWarp
       const torBefore = activeTor
+      const psiphonBefore = activePsiphon
+      const lanternBefore = activeLantern
       let warpFailure: { step: string; error: string; retryAfterMs?: number } | undefined
       let torFailure: { step: string; error: string } | undefined
+      let psiphonFailure: { step: string; error: string } | undefined
+      let lanternFailure: { step: string; error: string } | undefined
       let warpStatus: string | undefined
       let torStatus: string | undefined
+      let psiphonStatus: string | undefined
+      let lanternStatus: string | undefined
       const hadWarp = Boolean(warpBefore) || Boolean(current.warp?.httpUrl)
-      const hadTor = Boolean(torBefore)
+      const hadTor = Boolean(torBefore) || Boolean(current.tor?.socksUrl)
+      const hadPsiphon = Boolean(psiphonBefore) || Boolean(current.psiphon?.httpUrl)
+      const hadLantern = Boolean(lanternBefore) || Boolean(current.lantern?.httpUrl)
       const hybridHost = "opencode.ai"
       const warpBlocked = hybridTunnelBlocked("warp", hybridHost)
       const torBlocked = hybridTunnelBlocked("tor", hybridHost)
-      // When one tunnel is already blocked/spent for opencode.ai, fail over to
-      // the other instead of rotating the blocked one (and consuming its
-      // registration budget). Both tunnels still rotate when neither is blocked.
-      const skipWarp = fallbackToTor || (hadWarp && hadTor && warpBlocked && !torBlocked)
-      const skipTor = !fallbackToTor && hadWarp && hadTor && torBlocked && !warpBlocked
+      const psiphonBlocked = hybridTunnelBlocked("psiphon", hybridHost)
+      const lanternBlocked = hybridTunnelBlocked("lantern", hybridHost)
+      const live: Array<"warp" | "psiphon" | "lantern" | "tor"> = [
+        ...(hadWarp ? (["warp"] as const) : []),
+        ...(hadTor ? (["tor"] as const) : []),
+        ...(hadPsiphon ? (["psiphon"] as const) : []),
+        ...(hadLantern ? (["lantern"] as const) : []),
+      ]
+      const blocked: Record<"warp" | "psiphon" | "lantern" | "tor", boolean> = {
+        warp: warpBlocked,
+        psiphon: psiphonBlocked,
+        lantern: lanternBlocked,
+        tor: torBlocked,
+      }
+      // When a tunnel is already blocked/spent for opencode.ai, fail over to
+      // another healthy tunnel instead of rotating the blocked one (and
+      // consuming its registration budget). All live tunnels still rotate when
+      // none is blocked.
+      const shouldSkip = (tunnel: "warp" | "psiphon" | "lantern" | "tor"): boolean => {
+        if (tunnel === "warp" && fallbackToTor) return hadWarp
+        if (!blocked[tunnel]) return false
+        if (live.length <= 1) return false
+        return live.some((other) => other !== tunnel && !blocked[other])
+      }
+      const skipWarp = shouldSkip("warp")
+      const skipTor = shouldSkip("tor")
+      const skipPsiphon = shouldSkip("psiphon")
+      const skipLantern = shouldSkip("lantern")
       if (skipWarp && hadWarp) subSteps.push("hybrid skip=warp reason=blocked")
       if (skipTor && hadTor) subSteps.push("hybrid skip=tor reason=blocked")
+      if (skipPsiphon && hadPsiphon) subSteps.push("hybrid skip=psiphon reason=blocked")
+      if (skipLantern && hadLantern) subSteps.push("hybrid skip=lantern reason=blocked")
       if (hadWarp && !skipWarp) {
         if (!warpBefore) {
           warpFailure = { step: "not-running", error: "WARP is not running." }
@@ -2967,13 +3291,95 @@ export async function rotateEgress(
           if (outcome.ip_after && activeTor) activeTor = { ...activeTor, exitIp: outcome.ip_after }
         }
       }
+      if (hadPsiphon && psiphonBefore && !skipPsiphon) {
+        const outcome = await operations.rotatePsiphon({
+          owner: egressOwner(),
+          ipBefore: current.exitIp ?? null,
+          log: (line) => writeDiag(line),
+          cancelled: () => isCancelled(token),
+        })
+        subSteps.push(...outcome.steps)
+        if (isCancelled(token) || (outcome.status === "failed" && outcome.step === "cancelled")) {
+          activePsiphon = undefined
+          try {
+            await operations.stopPsiphon(egressOwner())
+          } catch {
+            /* best effort */
+          }
+          return rotationFailure(
+            "hybrid",
+            "cancelled",
+            `Hybrid rotation was cancelled ${CANCELLED_REASON}`,
+            current,
+            subSteps,
+            { ip_before: outcome.ip_before },
+          )
+        }
+        if (outcome.status === "failed") {
+          activePsiphon = undefined
+          try {
+            await operations.stopPsiphon(egressOwner())
+          } catch {
+            /* best effort */
+          }
+          psiphonFailure = { step: outcome.step, error: outcome.error }
+        } else {
+          activePsiphon = outcome.tunnel
+          psiphonStatus = outcome.status
+          if (outcome.status === "rotated") clearHybridTunnelBlock("psiphon", hybridHost)
+        }
+      }
+      if (hadLantern && lanternBefore && !skipLantern) {
+        const outcome = await operations.rotateLantern({
+          owner: egressOwner(),
+          ipBefore: current.exitIp ?? null,
+          log: (line) => writeDiag(line),
+          cancelled: () => isCancelled(token),
+        })
+        subSteps.push(...outcome.steps)
+        if (isCancelled(token) || (outcome.status === "failed" && outcome.step === "cancelled")) {
+          activeLantern = undefined
+          try {
+            await operations.stopLantern(egressOwner())
+          } catch {
+            /* best effort */
+          }
+          return rotationFailure(
+            "hybrid",
+            "cancelled",
+            `Hybrid rotation was cancelled ${CANCELLED_REASON}`,
+            current,
+            subSteps,
+            { ip_before: outcome.ip_before },
+          )
+        }
+        if (outcome.status === "failed") {
+          activeLantern = undefined
+          try {
+            await operations.stopLantern(egressOwner())
+          } catch {
+            /* best effort */
+          }
+          lanternFailure = { step: outcome.step, error: outcome.error }
+        } else {
+          activeLantern = outcome.tunnel
+          lanternStatus = outcome.status
+          if (outcome.status === "rotated") clearHybridTunnelBlock("lantern", hybridHost)
+        }
+      }
       // A tunnel that could not produce a fresh address must not keep serving
-      // opencode.ai while the other tunnel did rotate.
+      // opencode.ai while another tunnel did rotate.
       if (warpFailure || warpStatus === "same_ip" || warpStatus === "unverified") {
         blockHybridTunnel("warp", hybridHost, HYBRID_SPENT_MS)
       }
       if (torFailure || torStatus === "same_ip" || torStatus === "unverified") {
         blockHybridTunnel("tor", hybridHost, HYBRID_SPENT_MS)
+      }
+      if (psiphonFailure || psiphonStatus === "same_ip" || psiphonStatus === "unverified") {
+        blockHybridTunnel("psiphon", hybridHost, HYBRID_SPENT_MS)
+      }
+      if (lanternFailure || lanternStatus === "same_ip" || lanternStatus === "unverified") {
+        blockHybridTunnel("lantern", hybridHost, HYBRID_SPENT_MS)
       }
       if (isCancelled(token)) {
         return rotationFailure(
@@ -2987,10 +3393,17 @@ export async function rotateEgress(
       const now = Date.now()
       const hasWarp = Boolean(activeWarp)
       const hasTor = Boolean(activeTor)
-      if (!hasWarp && !hasTor) {
-        const primaryFailure = warpFailure ?? torFailure
+      const hasPsiphon = Boolean(activePsiphon)
+      const hasLantern = Boolean(activeLantern)
+      if (!hasWarp && !hasTor && !hasPsiphon && !hasLantern) {
+        const primaryFailure = warpFailure ?? torFailure ?? psiphonFailure ?? lanternFailure
         const error =
-          [warpFailure ? `WARP: ${warpFailure.error}` : undefined, torFailure ? `Tor: ${torFailure.error}` : undefined]
+          [
+            warpFailure ? `WARP: ${warpFailure.error}` : undefined,
+            torFailure ? `Tor: ${torFailure.error}` : undefined,
+            psiphonFailure ? `Psiphon: ${psiphonFailure.error}` : undefined,
+            lanternFailure ? `Lantern: ${lanternFailure.error}` : undefined,
+          ]
             .filter(Boolean)
             .join("; ") || "Hybrid rotation failed"
         const step = primaryFailure?.step ?? "rotate"
@@ -3028,27 +3441,49 @@ export async function rotateEgress(
       // Report the exit IP of the tunnel the router will actually use for
       // opencode.ai after this rotation, respecting the same block/latency
       // selection as live requests.
-      const chosen: "warp" | "tor" =
-        hasWarp && hasTor
-          ? selectHybridTunnel(hybridHost, { warp: true, tor: true })
-          : hasWarp
-            ? "warp"
-            : "tor"
+      const chosen = selectHybridTunnel(hybridHost, {
+        warp: hasWarp,
+        psiphon: hasPsiphon,
+        lantern: hasLantern,
+        tor: hasTor,
+      })
+      const exitFor = (tunnel: "warp" | "psiphon" | "lantern" | "tor"): string | undefined =>
+        tunnel === "warp"
+          ? activeWarp?.exitIp
+          : tunnel === "psiphon"
+            ? activePsiphon?.exitIp
+            : tunnel === "lantern"
+              ? activeLantern?.exitIp
+              : activeTor?.exitIp
       const finalIp =
-        chosen === "warp"
-          ? (activeWarp?.exitIp ?? activeTor?.exitIp ?? current.exitIp)
-          : (activeTor?.exitIp ?? activeWarp?.exitIp ?? current.exitIp)
-      const partialFailure = warpFailure ?? torFailure
+        exitFor(chosen) ?? activeWarp?.exitIp ?? activePsiphon?.exitIp ?? activeLantern?.exitIp ?? activeTor?.exitIp ?? current.exitIp
+      const partialFailure = warpFailure ?? torFailure ?? psiphonFailure ?? lanternFailure
       const partialError = partialFailure
-        ? [warpFailure ? `WARP: ${warpFailure.error}` : undefined, torFailure ? `Tor: ${torFailure.error}` : undefined]
+        ? [
+            warpFailure ? `WARP: ${warpFailure.error}` : undefined,
+            torFailure ? `Tor: ${torFailure.error}` : undefined,
+            psiphonFailure ? `Psiphon: ${psiphonFailure.error}` : undefined,
+            lanternFailure ? `Lantern: ${lanternFailure.error}` : undefined,
+          ]
             .filter(Boolean)
             .join("; ")
         : undefined
-      const chosenStatus = chosen === "warp" ? warpStatus : torStatus
+      const chosenStatus =
+        chosen === "warp"
+          ? warpStatus
+          : chosen === "tor"
+            ? torStatus
+            : chosen === "psiphon"
+              ? psiphonStatus
+              : lanternStatus
       const chosenBefore =
         chosen === "warp"
           ? (warpBefore?.exitIp ?? current.warp?.exitIp ?? current.exitIp)
-          : (torBefore?.exitIp ?? current.tor?.exitIp ?? current.exitIp)
+          : chosen === "tor"
+            ? (torBefore?.exitIp ?? current.tor?.exitIp ?? current.exitIp)
+            : chosen === "psiphon"
+              ? (psiphonBefore?.exitIp ?? current.psiphon?.exitIp ?? current.exitIp)
+              : (lanternBefore?.exitIp ?? current.lantern?.exitIp ?? current.exitIp)
       // A partial failure (e.g. WARP same-ip with Tor still serving) stays
       // honest: report failed plus the failed tunnel's step, even though the
       // surviving tunnel supplies the exit IP.
@@ -3067,17 +3502,9 @@ export async function rotateEgress(
         mode: "hybrid",
         phase: "ready",
         ...(activeWarp ? { warp: warpSnapshotEndpoint(activeWarp) } : {}),
-        ...(activeTor
-          ? {
-              tor: {
-                socksUrl: activeTor.socksUrl,
-                httpUrl: activeTor.httpUrl,
-                httpPort: activeTor.httpPort,
-                controlPort: activeTor.controlPort,
-                exitIp: activeTor.exitIp,
-              },
-            }
-          : {}),
+        ...(activeTor ? { tor: torSnapshotEndpoint(activeTor) } : {}),
+        ...(activePsiphon ? { psiphon: psiphonSnapshotEndpoint(activePsiphon) } : {}),
+        ...(activeLantern ? { lantern: lanternSnapshotEndpoint(activeLantern) } : {}),
         exitIp: finalIp,
         verifiedAt: now,
         rotatedAt: now,
@@ -3096,7 +3523,7 @@ export async function rotateEgress(
         ipAfter: finalIp ?? null,
         ...(partialFailure ? { step: partialFailure.step, error: partialError } : {}),
       })
-      if (warpFailure && hasTor) scheduleWarpRecovery("rotate")
+      if (warpFailure && (hasTor || hasPsiphon || hasLantern)) scheduleWarpRecovery("rotate")
       return {
         status: status as RotationOutcome["status"],
         mode: "hybrid",
@@ -3536,6 +3963,8 @@ export async function shutdownEgressService(): Promise<void> {
   activeWarp = undefined
   activeWarpProtocol = undefined
   activeTor = undefined
+  activePsiphon = undefined
+  activeLantern = undefined
   activeProxy = undefined
   proxyExitIps.clear()
   releaseOwnerLease()
@@ -3558,6 +3987,8 @@ export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {})
   activeWarp = undefined
   activeWarpProtocol = undefined
   activeTor = undefined
+  activePsiphon = undefined
+  activeLantern = undefined
   activeProxy = undefined
   proxyExitIps.clear()
   queue = Promise.resolve()
@@ -3576,5 +4007,33 @@ export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {})
   watchdogRouteCheckedAt = 0
   warpRecoveryBaseMs = Math.max(1, overrides.recoveryBaseMs ?? WARP_RECOVERY_BASE_MS)
   warpRecoveryMaxMs = Math.max(warpRecoveryBaseMs, overrides.recoveryMaxMs ?? WARP_RECOVERY_MAX_MS)
-  operations = { ...defaultOperations, ...overrides } as EgressOperations
+  const unavailablePsiphon = async () => ({
+    ok: false as const,
+    step: "dependency",
+    error: "Psiphon is not running: start the Psiphon app, or put your own psiphon-tunnel-core.exe in %LOCALAPPDATA%\\Programs\\Psiphon3, on PATH, or set OPENCODE_PSIPHON_CORE.",
+  })
+  const unavailableLantern = async () => ({
+    ok: false as const,
+    step: "dependency",
+    error: "Lantern is not installed: the app does not ship it. Put your own lantern-radiance.exe in %LOCALAPPDATA%\\Programs\\Lantern, on PATH, or set OPENCODE_LANTERN_CORE.",
+  })
+  const failedRotation = async () => ({
+    status: "failed" as const,
+    step: "rotate",
+    error: "Tunnel is not running.",
+    ip_before: null,
+    steps: [],
+  })
+  operations = {
+    ...defaultOperations,
+    setupPsiphon: unavailablePsiphon,
+    stopPsiphon: async () => {},
+    rotatePsiphon: failedRotation,
+    probePsiphonExit: async () => ({ ok: false as const, error: "Psiphon is not running." }),
+    setupLantern: unavailableLantern,
+    stopLantern: async () => {},
+    rotateLantern: failedRotation,
+    probeLanternExit: async () => ({ ok: false as const, error: "Lantern is not installed." }),
+    ...overrides,
+  } as EgressOperations
 }

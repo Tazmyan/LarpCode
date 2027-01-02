@@ -11,6 +11,8 @@ import { roots } from "#global-roots"
 import { canonicalEgressIdentity } from "./larpcode-egress-identity.js"
 
 export type EgressMode = "direct" | "warp" | "tor" | "hybrid" | "proxy"
+/** Per-request tunnel route; Psiphon and Lantern are only selected inside Hybrid. */
+export type RouteMode = EgressMode | "psiphon" | "lantern"
 export type EgressPhase = "off" | "starting" | "ready" | "active" | "rotating" | "failed" | "stopping"
 export type RouteReason =
   | "selected"
@@ -21,7 +23,7 @@ export type RouteReason =
   | "not-ready"
 
 export type RouteDecision = {
-  readonly route: EgressMode
+  readonly route: RouteMode
   readonly reason: RouteReason
 }
 
@@ -46,9 +48,27 @@ export type ProxyEndpoint = {
   readonly label?: string
 }
 
+export type PsiphonEndpoint = {
+  readonly httpUrl: string
+  readonly exitIp?: string
+  readonly port?: number
+  readonly region?: string
+  readonly usingApp?: boolean
+}
+
+export type LanternEndpoint = {
+  readonly httpUrl: string
+  readonly socksUrl?: string
+  readonly exitIp?: string
+  readonly httpPort?: number
+  readonly socksPort?: number
+  readonly server?: string
+  readonly usingApp?: boolean
+}
+
 export type LastRequest = {
   readonly host: string
-  readonly route: EgressMode
+  readonly route: RouteMode
   readonly reason: RouteReason
   readonly at: number
   readonly status?: number
@@ -107,7 +127,7 @@ export type IpUsageEntry = {
 export type RequestLogEntry = {
   readonly at: number
   readonly host: string
-  readonly route: EgressMode
+  readonly route: RouteMode
   readonly reason: RouteReason
   readonly status?: number
   readonly durationMs?: number
@@ -155,6 +175,8 @@ export type EgressSnapshot = {
   readonly installing?: Installing
   readonly warp?: WarpEndpoint
   readonly tor?: TorEndpoint
+  readonly psiphon?: PsiphonEndpoint
+  readonly lantern?: LanternEndpoint
   readonly proxy?: ProxyEndpoint
   /** Auto-rotate cooldown diagnostics (unix ms until a rotation is allowed). */
   readonly cooldownUntil?: number
@@ -190,6 +212,8 @@ export type PublicEgressState = {
     readonly controlPort?: number
     readonly ready: boolean
   }
+  readonly psiphon?: { readonly host: string; readonly port?: number; readonly ready: boolean }
+  readonly lantern?: { readonly host: string; readonly port?: number; readonly socksPort?: number; readonly ready: boolean }
   readonly proxy?: { readonly host: string; readonly port?: number; readonly ready: boolean }
 }
 
@@ -206,7 +230,7 @@ export class EgressNotReadyError extends Error {
         : snapshot.mode === "tor"
           ? "Tor"
           : snapshot.mode === "hybrid"
-            ? "Hybrid (WARP/Tor)"
+            ? "Hybrid"
             : snapshot.mode === "proxy"
               ? "Custom proxy"
               : "Egress"
@@ -320,27 +344,38 @@ function redactEndpoint(value: string | undefined): string | undefined {
 // through a verified tunnel. This is what upgrades ready -> active. The
 // optional detail appends to the bounded per-request log and per-IP usage.
 export function markEgressRequest(
-  route: EgressMode,
+  route: RouteMode,
   host: string,
   reason: RouteReason = "selected",
   detail: RequestLogDetail = {},
 ): EgressSnapshot {
   if (route === "direct") return snapshot
+  if ((route === "psiphon" || route === "lantern") && snapshot.mode !== "hybrid") return snapshot
   if (snapshot.mode !== route && snapshot.mode !== "hybrid") return snapshot
   if (snapshot.phase !== "ready" && snapshot.phase !== "active") return snapshot
-  if (route === "warp" || route === "tor") {
+  if (route === "warp" || route === "tor" || route === "psiphon" || route === "lantern") {
     recordTunnelOutcome(route, host, {
       ...(detail.status !== undefined ? { status: detail.status } : {}),
       ...(detail.durationMs !== undefined ? { durationMs: detail.durationMs } : {}),
     })
   }
   const now = Date.now()
-  // Hybrid routes each request through WARP or Tor; attribute usage and the
-  // latest exit to the tunnel that actually served the request, not always the
-  // primary tunnel.
+  // Hybrid routes each request through one of its tunnels; attribute usage and
+  // the latest exit to the tunnel that actually served the request, not always
+  // the primary tunnel.
+  const hybridExit =
+    route === "warp"
+      ? snapshot.warp?.exitIp
+      : route === "tor"
+        ? snapshot.tor?.exitIp
+        : route === "psiphon"
+          ? snapshot.psiphon?.exitIp
+          : route === "lantern"
+            ? snapshot.lantern?.exitIp
+            : undefined
   const routeExitIp =
-    snapshot.mode === "hybrid" && (route === "warp" || route === "tor")
-      ? ((route === "warp" ? snapshot.warp?.exitIp : snapshot.tor?.exitIp) ?? snapshot.exitIp)
+    snapshot.mode === "hybrid" && (route === "warp" || route === "tor" || route === "psiphon" || route === "lantern")
+      ? (hybridExit ?? snapshot.exitIp)
       : snapshot.exitIp
   const entry: RequestLogEntry = {
     at: now,
@@ -484,6 +519,8 @@ export type EgressClientDescriptor = {
     readonly httpPort?: number
     readonly controlPort?: number
   }
+  readonly psiphon?: { readonly httpUrl: string }
+  readonly lantern?: { readonly httpUrl: string; readonly socksUrl?: string }
   readonly proxy?: { readonly httpUrl: string }
   readonly lastRequest?: LastRequest
 }
@@ -516,6 +553,12 @@ export function clientDescriptor(value: EgressSnapshot = snapshot): EgressClient
             httpPort: value.tor.httpPort,
             controlPort: value.tor.controlPort,
           }
+        : undefined,
+    psiphon:
+      value.psiphon && value.mode === "hybrid" ? { httpUrl: value.psiphon.httpUrl } : undefined,
+    lantern:
+      value.lantern && value.mode === "hybrid"
+        ? { httpUrl: value.lantern.httpUrl, ...(value.lantern.socksUrl ? { socksUrl: value.lantern.socksUrl } : {}) }
         : undefined,
     proxy: value.proxy && value.mode === "proxy" ? { httpUrl: value.proxy.httpUrl } : undefined,
   }
@@ -706,6 +749,9 @@ export function publicEgressState(value: EgressSnapshot = snapshot): PublicEgres
   const torHttp = parseProxyUrl(value.tor?.httpUrl)
   const torSocks = parseProxyUrl(value.tor?.socksUrl)
   const proxy = parseProxyUrl(value.proxy?.httpUrl)
+  const psiphon = parseProxyUrl(value.psiphon?.httpUrl)
+  const lanternHttp = parseProxyUrl(value.lantern?.httpUrl)
+  const lanternSocks = parseProxyUrl(value.lantern?.socksUrl)
   return {
     mode: value.mode,
     phase: value.phase,
@@ -739,6 +785,21 @@ export function publicEgressState(value: EgressSnapshot = snapshot): PublicEgres
           socksPort: torSocks?.port,
           httpPort: torHttp?.port,
           controlPort: value.tor.controlPort,
+          ready: value.phase === "ready" || value.phase === "active",
+        }
+      : undefined,
+    psiphon: value.psiphon
+      ? {
+          host: psiphon?.host ?? "127.0.0.1",
+          port: psiphon?.port,
+          ready: value.phase === "ready" || value.phase === "active",
+        }
+      : undefined,
+    lantern: value.lantern
+      ? {
+          host: lanternHttp?.host ?? lanternSocks?.host ?? "127.0.0.1",
+          port: lanternHttp?.port,
+          socksPort: lanternSocks?.port,
           ready: value.phase === "ready" || value.phase === "active",
         }
       : undefined,
@@ -802,7 +863,8 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-export type TunnelKind = "warp" | "tor"
+export type TunnelKind = "warp" | "psiphon" | "lantern" | "tor"
+export type HybridAvailability = { readonly warp?: boolean; readonly psiphon?: boolean; readonly lantern?: boolean; readonly tor?: boolean }
 
 type TunnelMetrics = {
   ewmaLatencyMs?: number
@@ -814,7 +876,8 @@ const HYBRID_BLOCK_MS = 60_000
 /** How long a hybrid tunnel that could not produce a fresh address stays disfavored for opencode.ai. */
 export const HYBRID_SPENT_MS = 15 * 60_000
 const HYBRID_FAILURE_COOLDOWN_MS = 30_000
-const HYBRID_DEFAULT_LATENCY: Record<TunnelKind, number> = { warp: 200, tor: 800 }
+const HYBRID_DEFAULT_LATENCY: Record<TunnelKind, number> = { warp: 200, psiphon: 350, lantern: 450, tor: 800 }
+const HYBRID_TUNNEL_ORDER: readonly TunnelKind[] = ["warp", "psiphon", "lantern", "tor"]
 const HYBRID_SWITCH_HYSTERESIS_MS = 100
 const tunnelMetrics = new Map<string, TunnelMetrics>()
 
@@ -879,19 +942,28 @@ export function clearHybridTunnelBlock(tunnel: TunnelKind, host: string): void {
 
 /**
  * Fail over away from a spent hybrid tunnel: block it for a bounded cooldown
- * and lift any cooldown on the other tunnel so the next rotation can use it.
- * Returns the tunnel that should serve next.
+ * and lift cooldowns on the other available tunnels so the next route can be
+ * used. Returns the tunnel that should serve next.
  */
 export function failoverHybridTunnel(
   spent: TunnelKind,
   host: string,
   durationMs: number,
   now: number = Date.now(),
+  available?: HybridAvailability,
 ): TunnelKind {
-  const other: TunnelKind = spent === "warp" ? "tor" : "warp"
   blockHybridTunnel(spent, host, durationMs, now)
-  clearHybridTunnelBlock(other, host)
-  return other
+  if (!available) {
+    const other: TunnelKind = spent === "warp" ? "tor" : "warp"
+    clearHybridTunnelBlock(other, host)
+    return other
+  }
+  for (const tunnel of HYBRID_TUNNEL_ORDER) {
+    if (tunnel === spent || !available[tunnel]) continue
+    clearHybridTunnelBlock(tunnel, host)
+  }
+  const next = HYBRID_TUNNEL_ORDER.find((tunnel) => tunnel !== spent && available[tunnel])
+  return next ?? (spent === "warp" ? "tor" : "warp")
 }
 
 /** Whether a hybrid tunnel is currently blocked for one host. */
@@ -902,25 +974,30 @@ export function hybridTunnelBlocked(tunnel: TunnelKind, host: string, now: numbe
 
 export function selectHybridTunnel(
   host: string,
-  available: { readonly warp: boolean; readonly tor: boolean },
+  available: HybridAvailability,
   now: number = Date.now(),
 ): TunnelKind {
-  if (available.warp && !available.tor) return "warp"
-  if (available.tor && !available.warp) return "tor"
-  if (!available.warp && !available.tor) return "warp"
+  const ready = HYBRID_TUNNEL_ORDER.filter((tunnel) => available[tunnel])
+  if (ready.length === 0) return "warp"
+  if (ready.length === 1) return ready[0]!
 
-  const warpM = tunnelMetrics.get(metricKey("warp", host))
-  const torM = tunnelMetrics.get(metricKey("tor", host))
-  const warpBlocked = (warpM?.blockedUntil ?? 0) > now
-  const torBlocked = (torM?.blockedUntil ?? 0) > now
-
-  if (warpBlocked && !torBlocked) return "tor"
-  if (torBlocked && !warpBlocked) return "warp"
-  if (warpBlocked && torBlocked) {
-    return (warpM?.blockedUntil ?? 0) <= (torM?.blockedUntil ?? 0) ? "warp" : "tor"
+  // Blocked tunnels are avoided while any available tunnel is unblocked.
+  let candidates = ready.filter((tunnel) => !hybridTunnelBlocked(tunnel, host, now))
+  if (candidates.length === 0) {
+    const blocked = ready
+      .map((tunnel) => ({ tunnel, until: tunnelMetrics.get(metricKey(tunnel, host))?.blockedUntil ?? 0 }))
+      .sort((a, b) => a.until - b.until || HYBRID_TUNNEL_ORDER.indexOf(a.tunnel) - HYBRID_TUNNEL_ORDER.indexOf(b.tunnel))
+    candidates = [blocked[0]!.tunnel]
   }
-
-  const warpLat = warpM?.ewmaLatencyMs ?? HYBRID_DEFAULT_LATENCY.warp
-  const torLat = torM?.ewmaLatencyMs ?? HYBRID_DEFAULT_LATENCY.tor
-  return torLat + HYBRID_SWITCH_HYSTERESIS_MS < warpLat ? "tor" : "warp"
+  const latency = (tunnel: TunnelKind): number =>
+    tunnelMetrics.get(metricKey(tunnel, host))?.ewmaLatencyMs ?? HYBRID_DEFAULT_LATENCY[tunnel]
+  const ranked = [...candidates].sort(
+    (a, b) => latency(a) - latency(b) || HYBRID_TUNNEL_ORDER.indexOf(a) - HYBRID_TUNNEL_ORDER.indexOf(b),
+  )
+  let winner = ranked[0]!
+  // Keep WARP sticky unless another tunnel is clearly faster (existing WARP/Tor behavior).
+  if (winner !== "warp" && candidates.includes("warp")) {
+    if (latency(winner) + HYBRID_SWITCH_HYSTERESIS_MS >= latency("warp")) winner = "warp"
+  }
+  return winner
 }

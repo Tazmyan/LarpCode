@@ -11,6 +11,7 @@ import {
   setRawFetch,
   type EgressMode,
   type EgressSnapshot,
+  type RouteMode,
   type RouteDecision,
   type RouteReason,
 } from "./larpcode-egress-state.js"
@@ -178,9 +179,17 @@ export function decideRoute(
   if (mode === "hybrid") {
     const ready = isSnapshotReady(snapshot, "hybrid")
     const warpReady = ready && Boolean(snapshot.warp?.httpUrl)
+    const psiphonReady = ready && Boolean(snapshot.psiphon?.httpUrl)
+    const lanternReady = ready && Boolean(snapshot.lantern?.httpUrl)
     const torReady = ready && Boolean(snapshot.tor?.httpUrl) && isOpencodeHost(host)
-    if (!warpReady && !torReady) return { route: "warp", reason: "not-ready", host, needsTunnel: true }
-    const chosen = selectHybridTunnel(host, { warp: warpReady, tor: torReady })
+    if (!warpReady && !psiphonReady && !lanternReady && !torReady)
+      return { route: "warp", reason: "not-ready", host, needsTunnel: true }
+    const chosen = selectHybridTunnel(host, {
+      warp: warpReady,
+      psiphon: psiphonReady,
+      lantern: lanternReady,
+      tor: torReady,
+    })
     return { route: chosen, reason: "selected", host, needsTunnel: true }
   }
 
@@ -214,6 +223,8 @@ export function routeUsesEgress(
   return (
     decision.route === "warp" ||
     decision.route === "tor" ||
+    decision.route === "psiphon" ||
+    decision.route === "lantern" ||
     decision.route === "hybrid" ||
     decision.route === "proxy"
   )
@@ -233,10 +244,23 @@ export function selectTransport(
   return "bun-proxy"
 }
 
-function tunnelProxyUrl(route: "warp" | "tor" | "proxy", snapshot: EgressSnapshot): string {
+function tunnelProxyUrl(
+  route: "warp" | "tor" | "proxy" | "psiphon" | "lantern",
+  snapshot: EgressSnapshot,
+): string {
   if (route === "warp") {
     const url = snapshot.warp?.httpUrl
     if (!url) throw new EgressNotReadyError(snapshot, "WARP proxy endpoint is missing")
+    return url
+  }
+  if (route === "psiphon") {
+    const url = snapshot.psiphon?.httpUrl
+    if (!url) throw new EgressNotReadyError(snapshot, "Psiphon proxy endpoint is missing")
+    return url
+  }
+  if (route === "lantern") {
+    const url = snapshot.lantern?.httpUrl
+    if (!url) throw new EgressNotReadyError(snapshot, "Lantern proxy endpoint is missing")
     return url
   }
   if (route === "proxy") {
@@ -251,8 +275,18 @@ function tunnelProxyUrl(route: "warp" | "tor" | "proxy", snapshot: EgressSnapsho
   return url
 }
 
-function selectedTunnel(route: EgressMode, snapshot: EgressSnapshot): "warp" | "tor" | "proxy" {
-  if (route === "warp" || route === "tor" || route === "proxy") return route
+function selectedTunnel(
+  route: EgressMode | RouteMode,
+  snapshot: EgressSnapshot,
+): "warp" | "tor" | "proxy" | "psiphon" | "lantern" {
+  if (
+    route === "warp" ||
+    route === "tor" ||
+    route === "proxy" ||
+    route === "psiphon" ||
+    route === "lantern"
+  )
+    return route
   if (route === "direct") return "warp"
   throw new EgressNotReadyError(snapshot, "Hybrid route did not select a tunnel")
 }
@@ -283,9 +317,13 @@ async function sendRouted(
       ? safeEndpoint(snapshot.warp?.httpUrl)
       : decision.route === "tor"
         ? safeEndpoint(snapshot.tor?.httpUrl)
-        : decision.route === "proxy"
-          ? safeEndpoint(snapshot.proxy?.httpUrl)
-          : undefined
+        : decision.route === "psiphon"
+          ? safeEndpoint(snapshot.psiphon?.httpUrl)
+          : decision.route === "lantern"
+            ? safeEndpoint(snapshot.lantern?.httpUrl)
+            : decision.route === "proxy"
+              ? safeEndpoint(snapshot.proxy?.httpUrl)
+              : undefined
   logEgressDecision(decision.host, decision, endpoint)
 
   const directMode = snapshot.mode === "direct" && decision.route === "direct"
@@ -398,7 +436,7 @@ export function wrapEgressFetch<T extends typeof fetch>(baseFetch: T): T {
         snapshot.mode === "warp"
           ? "WARP"
           : snapshot.mode === "hybrid"
-            ? "Hybrid (WARP/Tor)"
+            ? "Hybrid"
             : snapshot.mode === "proxy"
               ? "Custom proxy"
               : "Tor"
@@ -418,7 +456,7 @@ export function assertCustomFetchUsable(customFetch: unknown, snapshot: EgressSn
     snapshot.mode === "warp"
       ? "WARP"
       : snapshot.mode === "hybrid"
-        ? "Hybrid (WARP/Tor)"
+        ? "Hybrid"
         : snapshot.mode === "proxy"
           ? "Custom proxy"
           : "Tor"
@@ -457,7 +495,7 @@ export async function routeCertifiedFetch(
   }
   if (!supportsCertifiedProxy()) {
     throw new Error(
-      `Client TLS certificates cannot be combined with ${decision.route === "direct" ? "the selected tunnel" : decision.route === "warp" ? "WARP" : decision.route === "hybrid" ? "Hybrid" : decision.route === "proxy" ? "Custom proxy" : "Tor"} on this runtime. Switch to Direct or remove the client certificate.`,
+      `Client TLS certificates cannot be combined with ${decision.route === "direct" ? "the selected tunnel" : decision.route === "warp" ? "WARP" : decision.route === "psiphon" ? "Psiphon" : decision.route === "lantern" ? "Lantern" : decision.route === "hybrid" ? "Hybrid" : decision.route === "proxy" ? "Custom proxy" : "Tor"} on this runtime. Switch to Direct or remove the client certificate.`,
     )
   }
   let transport: RouteTransport = "native"
@@ -537,7 +575,7 @@ export function seedEgressSnapshot(mode: EgressMode): EgressSnapshot {
     return setEgressSnapshot({ mode: "direct", phase: "off" })
   }
   const label =
-    mode === "warp" ? "WARP" : mode === "hybrid" ? "Hybrid (WARP + Tor)" : mode === "proxy" ? "Custom proxy" : "Tor"
+    mode === "warp" ? "WARP" : mode === "hybrid" ? "Hybrid (Auto)" : mode === "proxy" ? "Custom proxy" : "Tor"
   return setEgressSnapshot({
     mode,
     phase: "starting",

@@ -1,8 +1,15 @@
-// Pinned dependency manifest for LarpCode's app-scoped WARP and Tor tunnels.
+// Pinned dependency manifest for LarpCode's app-scoped WARP, Psiphon, Lantern, and Tor tunnels.
 // Every runtime download is verified against the SHA256 recorded here before
 // extraction or installation. Bundled copies are preferred by the resolver.
 
-export type EgressDependencyID = "wireproxy" | "wgcf" | "usque" | "tor" | "impersonate"
+export type EgressDependencyID =
+  | "wireproxy"
+  | "wgcf"
+  | "usque"
+  | "tor"
+  | "impersonate"
+  | "psiphon"
+  | "lantern"
 
 /**
  * Assets pinned in the manifest. Tor pluggable transports are downloaded from
@@ -30,12 +37,16 @@ export const WGCF_VERSION = "2.3.1"
 export const USQUE_VERSION = "5.0.0"
 export const TOR_VERSION = "16.0.1"
 export const IMPERSONATE_VERSION = "2.3.2"
+export const PSIPHON_VERSION = "5ef8dc79"
+export const LANTERN_VERSION = "external"
 
 const WIREPROXY_RELEASE = "https://github.com/windtf/wireproxy/releases/download/v1.1.3"
 const WGCF_RELEASE = "https://github.com/ViRb3/wgcf/releases/download/v2.3.1"
 const USQUE_RELEASE = "https://github.com/Diniboy1123/usque/releases/download/v5.0.0"
 const TOR_RELEASE = "https://archive.torproject.org/tor-package-archive/torbrowser/16.0.1"
 const IMPERSONATE_RELEASE = "https://github.com/lexiforest/curl-impersonate/releases/download/v2.3.2"
+const PSIPHON_CORE_URL =
+  "https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/5ef8dc79dc7cb19b0db998bbe6c595e856f49439/windows/psiphon-tunnel-core-i686.exe"
 
 const IMPERSONATE_SHA: Record<string, string> = {
   "x86_64-win32": "94affc91c64991552403d427cf0e6656ee74f85dcbe58c0ba389f540819f40db",
@@ -218,6 +229,24 @@ function impersonateAsset(platform: NodeJS.Platform, arch: string): EgressAsset 
   }
 }
 
+
+function psiphonAsset(platform: NodeJS.Platform, arch: string): EgressAsset | undefined {
+  if (platform !== "win32") return undefined
+  const a = normalizeArch(arch)
+  if (!a) return undefined
+  return {
+    id: "psiphon",
+    name: "Psiphon",
+    version: PSIPHON_VERSION,
+    platform: "win32",
+    arch: a === "amd64" ? "x64" : "arm64",
+    url: PSIPHON_CORE_URL,
+    sha256: "1e211bdd7a584faa9f9bad345595ed57249e6b867d17bb5da4c70a6f0e041db4",
+    binary: "psiphon-tunnel-core.exe",
+    archive: "file",
+  }
+}
+
 export function resolveAsset(
   id: PinnedAssetID,
   platform: NodeJS.Platform = process.platform,
@@ -228,6 +257,8 @@ export function resolveAsset(
   if (id === "usque") return usqueAsset(platform, arch)
   if (id === "tor") return torAsset(platform, arch)
   if (id === "lyrebird" || id === "conjure-client") return torTransportAsset(id, platform, arch)
+  if (id === "psiphon") return psiphonAsset(platform, arch)
+  if (id === "lantern") return undefined
   return impersonateAsset(platform, arch)
 }
 
@@ -256,6 +287,7 @@ export function allAssets(): EgressAsset[] {
         "impersonate",
         "lyrebird",
         "conjure-client",
+        "psiphon",
       ] as const) {
         const asset = resolveAsset(id, platform, arch)
         if (asset) result.push(asset)
@@ -274,6 +306,10 @@ export function missingAssetMessage(id: PinnedAssetID, platform: NodeJS.Platform
     return `curl-impersonate is not available for ${platform}/${arch}. Use native fetch or another network mode.`
   if (id === "lyrebird" || id === "conjure-client")
     return `${id} is not available for ${platform}/${arch} (no Tor Expert Bundle). Use Direct or another network mode.`
+  if (id === "psiphon")
+    return `Psiphon is only bundled for Windows; put psiphon-tunnel-core in the Psiphon app folder or on PATH, or set LARPCODE_PSIPHON_CORE.`
+  if (id === "lantern")
+    return `Lantern is not bundled: install the Lantern app or put lantern-radiance on PATH, or set LARPCODE_LANTERN_CORE.`
   const label = id === "wireproxy" ? "WARP" : id === "wgcf" ? "WARP" : id === "usque" ? "WARP MASQUE" : "Tor"
   return `${label} is not available for ${platform}/${arch}. Use Direct or another network mode.`
 }
@@ -286,6 +322,8 @@ export const dependencyEnv: Record<PinnedAssetID, string> = {
   impersonate: "LARPCODE_CURL_IMPERSONATE",
   lyrebird: "LARPCODE_LYREBIRD_BIN",
   "conjure-client": "LARPCODE_CONJURE_CLIENT_BIN",
+  psiphon: "LARPCODE_PSIPHON_CORE",
+  lantern: "LARPCODE_LANTERN_CORE",
 }
 
 export type DependencyLicense = {

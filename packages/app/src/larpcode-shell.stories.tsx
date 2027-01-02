@@ -111,7 +111,7 @@ const EGRESS: Record<string, PublicEgressState | undefined> = {
     warp: { host: "127.0.0.1", httpPort: 48000, ready: true },
     tor: { host: "127.0.0.1", socksPort: 42000, httpPort: 42001, ready: true },
   },
-  "hybrid-failed": { mode: "hybrid", phase: "failed", error: "WARP and Tor both failed" },
+  "hybrid-failed": { mode: "hybrid", phase: "failed", error: "All Hybrid tunnels failed" },
   unavailable: undefined,
 }
 

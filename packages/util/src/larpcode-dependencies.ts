@@ -3,6 +3,8 @@ import path from "node:path"
 import {
   dependencyEnv,
   IMPERSONATE_VERSION,
+  LANTERN_VERSION,
+  PSIPHON_VERSION,
   missingAssetMessage,
   resolveAsset,
   TOR_VERSION,
@@ -61,7 +63,20 @@ function binaryNames(id: DependencyID): string[] {
   if (id === "wgcf") return process.platform === "win32" ? ["wgcf.exe"] : ["wgcf"]
   if (id === "usque") return process.platform === "win32" ? ["usque.exe"] : ["usque"]
   if (id === "tor") return process.platform === "win32" ? ["tor.exe"] : ["tor"]
+  if (id === "psiphon")
+    return process.platform === "win32" ? ["psiphon-tunnel-core.exe"] : ["psiphon-tunnel-core", "psiphon-tunnel-core.exe"]
+  if (id === "lantern")
+    return process.platform === "win32" ? ["lantern-radiance.exe"] : ["lantern-radiance"]
   return process.platform === "win32" ? ["curl-impersonate.exe"] : ["curl-impersonate"]
+}
+
+const ENV_ALIASES: Partial<Record<DependencyID, readonly string[]>> = {
+  psiphon: ["OPENCODE_PSIPHON_CORE"],
+  lantern: ["OPENCODE_LANTERN_CORE"],
+}
+
+function envNamesFor(id: DependencyID): string[] {
+  return [dependencyEnv[id], ...(ENV_ALIASES[id] ?? [])]
 }
 
 function impersonateDisabled(value: string): boolean {
@@ -73,7 +88,28 @@ function bundledFolders(id: DependencyID): string[] {
   if (id === "wgcf") return ["warp", "wgcf"]
   if (id === "usque") return ["warp", "usque"]
   if (id === "tor") return ["tor"]
+  if (id === "psiphon") return ["psiphon"]
+  if (id === "lantern") return ["lantern"]
   return ["impersonate"]
+}
+
+function installedLocations(id: DependencyID): string[] {
+  if (process.platform !== "win32") return []
+  const local = process.env.LOCALAPPDATA
+  if (id === "psiphon") {
+    const list = [
+      "C:\\Program Files\\Psiphon3\\psiphon-tunnel-core.exe",
+      "C:\\Program Files (x86)\\Psiphon3\\psiphon-tunnel-core.exe",
+    ]
+    if (local) list.push(path.join(local, "Programs", "Psiphon3", "psiphon-tunnel-core.exe"))
+    return list
+  }
+  if (id === "lantern") {
+    const list = ["C:\\Program Files\\Lantern\\lantern-radiance.exe"]
+    if (local) list.push(path.join(local, "Programs", "Lantern", "lantern-radiance.exe"))
+    return list
+  }
+  return []
 }
 
 function findBundledFor(id: DependencyID): string | undefined {
@@ -97,9 +133,9 @@ function findPathFor(id: DependencyID): string | undefined {
 }
 
 export function resolveDependency(id: DependencyID): DependencyResolution {
-  const envName = dependencyEnv[id]
-  const override = process.env[envName]
-  if (override !== undefined) {
+  for (const name of envNamesFor(id)) {
+    const override = process.env[name]
+    if (override === undefined) continue
     if (id === "impersonate" && impersonateDisabled(override)) {
       return { reason: "disabled", envValue: override }
     }
@@ -114,9 +150,20 @@ export function resolveDependency(id: DependencyID): DependencyResolution {
   if (bundled) return { path: bundled, source: "bundled" }
   const managed = findManagedFor(id)
   if (managed) return { path: managed, source: "managed" }
+  for (const candidate of installedLocations(id)) {
+    if (isFile(candidate)) return { path: candidate, source: "path" }
+  }
   const onPath = findPathFor(id)
   if (onPath) return { path: onPath, source: "path" }
   return { reason: "missing" }
+}
+
+export function findPsiphon(): string | undefined {
+  return resolveDependency("psiphon").path
+}
+
+export function findLantern(): string | undefined {
+  return resolveDependency("lantern").path
 }
 
 export function findWireproxy(): string | undefined {
@@ -401,6 +448,8 @@ function pinnedVersion(id: DependencyID): string {
   if (id === "wgcf") return WGCF_VERSION
   if (id === "usque") return USQUE_VERSION
   if (id === "tor") return TOR_VERSION
+  if (id === "psiphon") return PSIPHON_VERSION
+  if (id === "lantern") return LANTERN_VERSION
   return IMPERSONATE_VERSION
 }
 
@@ -429,6 +478,28 @@ function dependencyReport(
         installed: false,
         detail: `${envName} points to ${resolved.envValue ?? ""}, which does not exist (explicit override fails closed).`,
         hint: `Fix or unset ${envName}; LarpCode does not fall back to another binary while it is set.`,
+      }
+    }
+    if (id === "lantern") {
+      return {
+        id,
+        name,
+        installed: false,
+        detail: missingDetail,
+        hint:
+          `${missingDetail} Install and connect the Lantern app, put your own lantern-radiance binary in ` +
+          `%LOCALAPPDATA%\\Programs\\Lantern or on PATH, or set ${envName} (or OPENCODE_LANTERN_CORE).`,
+      }
+    }
+    if (id === "psiphon") {
+      return {
+        id,
+        name,
+        installed: false,
+        detail: missingDetail,
+        hint:
+          `${missingDetail} Install and run the Psiphon app, put your own psiphon-tunnel-core binary in the ` +
+          `Psiphon app folder or on PATH, or set ${envName} (or OPENCODE_PSIPHON_CORE).`,
       }
     }
     return {
@@ -478,13 +549,25 @@ export function inspect(): Report {
     "Tor routing uses the bundled Tor Expert Bundle and stops with LarpCode.",
     "Tor was not found (bundled, managed install, or PATH).",
   )
+  const psiphon = dependencyReport(
+    "psiphon",
+    "Psiphon",
+    "Psiphon joins Hybrid mode when available.",
+    "Psiphon was not found (bundled, managed install, app folder, or PATH).",
+  )
+  const lantern = dependencyReport(
+    "lantern",
+    "Lantern",
+    "Lantern joins Hybrid mode when installed and available.",
+    "Lantern was not found (app folder or PATH).",
+  )
   const impersonate = dependencyReport(
     "impersonate",
     "curl-impersonate",
     "opencode.ai requests carry a browser TLS fingerprint.",
     "curl-impersonate was not found (bundled, managed install, or PATH).",
   )
-  const dependencies = [wireproxy, wgcf, usque, tor, impersonate]
+  const dependencies = [wireproxy, wgcf, usque, tor, psiphon, lantern, impersonate]
   const proxy = proxyValue()
   return {
     dependencies,
@@ -542,12 +625,14 @@ export function missingDependenciesFor(
 
 const DEPENDENCY_ERROR_PATTERNS = [
   /missing (?:warp )?dependenc/i,
-  /\b(?:wireproxy|wgcf|usque|tor)(?: binary)? was not found\b/i,
+  /\b(?:wireproxy|wgcf|usque|tor|psiphon|lantern)(?: binary)? (?:was|were) not found\b/i,
   /was not found \(bundled/i,
   /not found \(bundled, managed/i,
-  /could not install (?:wireproxy|wgcf|usque|tor|tor expert bundle)/i,
+  /not found \(bundled, managed install, app folder/i,
+  /not found \(app folder or PATH/i,
+  /could not install (?:wireproxy|wgcf|usque|tor|tor expert bundle|psiphon)/i,
   /no (?:wireproxy|wgcf|usque|tor) build is available/i,
-  /(?:warp|tor) is not available (?:on|for) /i,
+  /(?:warp|tor|psiphon|lantern) is not available (?:on|for) /i,
 ]
 
 /** Whether a failure step/error means a tunnel dependency is missing or could not be installed. */
@@ -618,7 +703,7 @@ export function dependencyFailureNotice(
       : mode === "tor"
         ? "Tor"
         : mode === "hybrid"
-          ? "Hybrid (WARP + Tor)"
+          ? "Hybrid (Auto)"
           : undefined
   const message =
     names.length === 0

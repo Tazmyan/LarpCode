@@ -149,7 +149,7 @@ describe("egress dependency manifest", () => {
       impersonate: "2.3.2",
     })
     const assets = allAssets()
-    expect(assets.length).toBe(37)
+    expect(assets.length).toBe(39)
     for (const asset of assets) {
       expect(asset.url.startsWith("https://")).toBe(true)
       expect(asset.sha256).toMatch(/^[0-9a-f]{64}$/)
@@ -214,6 +214,8 @@ describe("egress dependency manifest", () => {
       impersonate: "LARPCODE_CURL_IMPERSONATE",
       lyrebird: "LARPCODE_LYREBIRD_BIN",
       "conjure-client": "LARPCODE_CONJURE_CLIENT_BIN",
+      psiphon: "LARPCODE_PSIPHON_CORE",
+      lantern: "LARPCODE_LANTERN_CORE",
     })
     expect(DEPENDENCY_LICENSES).toEqual({
       wireproxy: {

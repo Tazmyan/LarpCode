@@ -9,7 +9,7 @@ import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, stat
 import { withoutProxyEnv } from "./larpcode-egress-env.js"
 import { commandLineForPid, isPidAlive, killPid, sleep } from "./larpcode-egress-state.js"
 
-export type SupervisorKind = "warp" | "masque" | "tor"
+export type SupervisorKind = "warp" | "masque" | "tor" | "psiphon" | "lantern"
 
 export type SupervisorSpec = {
   readonly kind: SupervisorKind
@@ -111,7 +111,11 @@ export function commandMatchesLarpcode(record: PidRecord, marker: string): boole
   if (!cmd) return false
   const lower = cmd.toLowerCase()
   return (
-    (lower.includes("wireproxy") || lower.includes("usque") || /(^|[\\/\s])tor(\.exe)?(\s|$)/i.test(cmd)) &&
+    (lower.includes("wireproxy") ||
+      lower.includes("usque") ||
+      lower.includes("psiphon-tunnel-core") ||
+      lower.includes("lantern-radiance") ||
+      /(^|[\\/\s])tor(\.exe)?(\s|$)/i.test(cmd)) &&
     cmd.includes(record.configPath)
   )
 }

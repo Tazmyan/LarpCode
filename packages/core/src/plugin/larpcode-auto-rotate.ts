@@ -2265,14 +2265,19 @@ function sanitizeDiagValue(value: string | undefined): string {
 function hybridServingTunnel(snapshot: EgressSnapshot): TunnelKind | undefined {
   if (snapshot.mode !== "hybrid") return undefined
   const route = snapshot.lastRequest?.route
-  if (route === "warp" || route === "tor") return route
+  if (route === "warp" || route === "psiphon" || route === "lantern" || route === "tor") return route
   const exit = canonicalEgressIdentity(snapshot.exitIp)
-  const torIp = canonicalEgressIdentity(snapshot.tor?.exitIp)
-  const warpIp = canonicalEgressIdentity(snapshot.warp?.exitIp)
-  if (exit && torIp === exit && warpIp !== exit) return "tor"
-  if (exit && warpIp === exit && torIp !== exit) return "warp"
-  if (snapshot.tor?.httpUrl && !snapshot.warp?.httpUrl) return "tor"
-  return "warp"
+  const endpoints: Array<{ tunnel: TunnelKind; ip?: string; url?: string }> = [
+    { tunnel: "warp", ip: canonicalEgressIdentity(snapshot.warp?.exitIp), url: snapshot.warp?.httpUrl },
+    { tunnel: "psiphon", ip: canonicalEgressIdentity(snapshot.psiphon?.exitIp), url: snapshot.psiphon?.httpUrl },
+    { tunnel: "lantern", ip: canonicalEgressIdentity(snapshot.lantern?.exitIp), url: snapshot.lantern?.httpUrl },
+    { tunnel: "tor", ip: canonicalEgressIdentity(snapshot.tor?.exitIp), url: snapshot.tor?.httpUrl },
+  ]
+  if (exit) {
+    const match = endpoints.find((entry) => entry.ip === exit)
+    if (match) return match.tunnel
+  }
+  return endpoints.find((entry) => entry.url)?.tunnel ?? "warp"
 }
 
 async function autoResetRotateUntilClear(
@@ -2323,7 +2328,20 @@ async function autoResetRotateUntilClear(
     if (!autoRoute || !routeIsSpent(fails, limitStreak, autoRoute)) return false
     if (mode !== "hybrid" || !servingTunnel) return false
     const spent = servingTunnel
-    servingTunnel = failoverHybridTunnel(spent, "opencode.ai", HYBRID_SPENT_MS)
+    const snapshot = getEgressSnapshot()
+    const available = {
+      warp: Boolean(snapshot.warp?.httpUrl),
+      psiphon: Boolean(snapshot.psiphon?.httpUrl),
+      lantern: Boolean(snapshot.lantern?.httpUrl),
+      tor: Boolean(snapshot.tor?.httpUrl),
+    }
+    servingTunnel = failoverHybridTunnel(
+      spent,
+      "opencode.ai",
+      HYBRID_SPENT_MS,
+      Date.now(),
+      Object.values(available).some(Boolean) ? available : undefined,
+    )
     writeDiag(`[auto-reset] failover from=${spent} to=${servingTunnel} reason=route-spent`)
     fails = 0
     limitStreak = 0

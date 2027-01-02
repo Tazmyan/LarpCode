@@ -417,6 +417,58 @@ describe("desktop egress proxy driver", () => {
     })
   })
 
+  test("falls back to Psiphon, then Lantern, then Tor loopback endpoints in Hybrid when WARP is unavailable", async () => {
+    await startWithRoutes({
+      state: () => hybridState("ready"),
+      client: () => hybridDescriptor({
+        warp: undefined,
+        psiphon: { httpUrl: "http://127.0.0.1:43201" },
+        lantern: { httpUrl: "http://127.0.0.1:43202", socksUrl: "socks5://127.0.0.1:43203" },
+      }),
+    })
+    const psiphon = await waitFor(() => {
+      const value = latestPublished()
+      return value?.status === "applied" ? value : undefined
+    })
+    expect(psiphon).toMatchObject({ status: "applied", port: 43201 })
+    expect(pacScriptOf(proxyCalls.at(-1)!)).toContain("PROXY 127.0.0.1:43201")
+
+    fetchHandler = (url) => {
+      if (url.endsWith("/_larpcode/egress")) return Response.json(hybridState("ready"))
+      return Response.json(
+        hybridDescriptor({
+          warp: undefined,
+          lantern: { httpUrl: "http://127.0.0.1:43202", socksUrl: "socks5://127.0.0.1:43203" },
+        }),
+      )
+    }
+    triggerPoll()
+    await waitFor(() => {
+      const value = latestPublished()
+      return value?.status === "applied" && value.port === 43202 ? value : undefined
+    })
+    expect(pacScriptOf(proxyCalls.at(-1)!)).toContain("PROXY 127.0.0.1:43202")
+
+    fetchHandler = (url) => {
+      if (url.endsWith("/_larpcode/egress")) return Response.json(hybridState("ready"))
+      return Response.json(
+        hybridDescriptor({
+          warp: undefined,
+          psiphon: { httpUrl: "http://198.51.100.1:43201" },
+          tor: { httpUrl: "http://127.0.0.1:43204", httpPort: 43204 },
+        }),
+      )
+    }
+    triggerPoll()
+    await waitFor(() => {
+      const value = latestPublished()
+      return value?.status === "applied" && value.port === 43204 ? value : undefined
+    })
+    const pac = pacScriptOf(proxyCalls.at(-1)!)
+    expect(pac).toContain("PROXY 127.0.0.1:43204")
+    expect(pac).not.toContain("198.51.100.1")
+  })
+
   test.each([
     ["missing", undefined],
     ["non-loopback", "http://198.51.100.1:43125"],

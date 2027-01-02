@@ -207,7 +207,7 @@ describe("composer egress rotate control", () => {
       expect(viewOf(view.button())).toEqual({
         label: "Rotate now",
         text: "Rotate now",
-        title: "Automatic rotation applies when WARP or Tor is selected. Direct mode has no tunnel to rotate.",
+        title: "Automatic rotation applies when WARP, Tor, or Hybrid is selected. Direct mode has no tunnel to rotate.",
         disabled: true,
         busy: null,
         state: "direct",

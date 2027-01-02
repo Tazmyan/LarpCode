@@ -1768,6 +1768,331 @@ describe("hybrid WARP/Tor mode", () => {
   })
 })
 
+describe("hybrid auto mode with Psiphon and Lantern", () => {
+  const warpTunnel = {
+    dir: root,
+    configPath: path.join(root, "usque-config.json"),
+    pidFile: path.join(root, "usque.pid"),
+    logPath: path.join(root, "usque.log"),
+    httpPort: 43001,
+    username: "u",
+    password: "p",
+    httpUrl: "http://u:p@127.0.0.1:43001",
+    exitIp: "203.0.113.5",
+  }
+  const torTunnel = {
+    dir: root,
+    torrcPath: path.join(root, "torrc"),
+    pidFile: path.join(root, "tor.pid"),
+    logPath: path.join(root, "tor.log"),
+    cookiePath: path.join(root, "control_auth_cookie"),
+    socksPort: 42001,
+    controlPort: 42002,
+    httpPort: 42003,
+    socksUrl: "socks5://127.0.0.1:42001",
+    httpUrl: "http://127.0.0.1:42003",
+    exitIp: "198.51.100.8",
+  }
+  const psiphonTunnel = {
+    dir: path.join(root, "psiphon"),
+    configPath: path.join(root, "psiphon", "psiphon.config.json"),
+    pidFile: path.join(root, "psiphon", "psiphon.pid"),
+    logPath: path.join(root, "psiphon", "psiphon.log"),
+    httpPort: 44001,
+    httpUrl: "http://127.0.0.1:44001",
+    exitIp: "192.0.2.10",
+    region: "US",
+  }
+  const lanternTunnel = {
+    dir: path.join(root, "lantern"),
+    configPath: path.join(root, "lantern"),
+    pidFile: path.join(root, "lantern", "lantern.pid"),
+    logPath: path.join(root, "lantern", "lantern.log"),
+    httpPort: 44003,
+    socksPort: 44002,
+    httpUrl: "http://127.0.0.1:44003",
+    socksUrl: "socks5://127.0.0.1:44002",
+    exitIp: "192.0.2.20",
+    server: "us-1",
+  }
+
+  const allReady = (extra: Parameters<typeof service._resetEgressServiceForTests>[0] = {}) =>
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      stopPsiphon: async () => {},
+      stopLantern: async () => {},
+      setupMasque: async () => ({ ok: true as const, tunnel: warpTunnel }),
+      setupTor: async () => ({ ok: true as const, tunnel: torTunnel }),
+      setupPsiphon: async () => ({ ok: true as const, tunnel: psiphonTunnel }),
+      setupLantern: async () => ({ ok: true as const, tunnel: lanternTunnel }),
+      ...extra,
+    })
+
+  test("starts all four tunnels and exposes them in state and the client descriptor", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    allReady()
+    const result = await service.applyEgressMode("hybrid")
+    expect(result.ok).toBe(true)
+    expect(result.state).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: warpTunnel.exitIp,
+      warp: { ready: true },
+      tor: { ready: true },
+      psiphon: { host: "127.0.0.1", port: 44001, ready: true },
+      lantern: { host: "127.0.0.1", port: 44003, socksPort: 44002, ready: true },
+    })
+    expect((result.state as { error?: string }).error).toBeUndefined()
+    const descriptor = service.getClientDescriptor()
+    expect(descriptor).toMatchObject({
+      mode: "hybrid",
+      ready: true,
+      psiphon: { httpUrl: psiphonTunnel.httpUrl },
+      lantern: { httpUrl: lanternTunnel.httpUrl, socksUrl: lanternTunnel.socksUrl },
+    })
+
+    const snapshot = state.getEgressSnapshot()
+    expect(router.decideRoute("hybrid", "https://opencode.ai/v1/messages", snapshot)).toMatchObject({
+      route: "warp",
+    })
+    state.blockHybridTunnel("warp", "opencode.ai", 60_000)
+    expect(router.decideRoute("hybrid", "https://opencode.ai/v1/messages", state.getEgressSnapshot())).toMatchObject({
+      route: "psiphon",
+    })
+  })
+
+  test("silently skips unavailable optional tunnels and reports real optional failures", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      setupMasque: async () => ({ ok: true as const, tunnel: warpTunnel }),
+      setupTor: async () => ({ ok: true as const, tunnel: torTunnel }),
+    })
+    const skipped = await service.applyEgressMode("hybrid")
+    expect(skipped.ok).toBe(true)
+    expect(skipped.state).toMatchObject({ mode: "hybrid", phase: "ready", exitIp: warpTunnel.exitIp })
+    expect((skipped.state as { error?: string }).error).toBeUndefined()
+    expect((skipped.state as { psiphon?: unknown }).psiphon).toBeUndefined()
+    expect((skipped.state as { lantern?: unknown }).lantern).toBeUndefined()
+
+    state.resetEgressSnapshot()
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      setupMasque: async () => ({ ok: true as const, tunnel: warpTunnel }),
+      setupTor: async () => ({ ok: true as const, tunnel: torTunnel }),
+      setupPsiphon: async () => ({
+        ok: false as const,
+        step: "connect",
+        error: "Psiphon did not connect in 60 s.",
+      }),
+      setupLantern: async () => ({ ok: true as const, tunnel: lanternTunnel }),
+    })
+    const partial = await service.applyEgressMode("hybrid")
+    expect(partial.ok).toBe(true)
+    expect(partial.state).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: warpTunnel.exitIp,
+      lantern: { host: "127.0.0.1", port: 44003, ready: true },
+    })
+    expect((partial.state as { error?: string }).error).toContain("Psiphon: Psiphon did not connect in 60 s.")
+    expect((partial.state as { error?: string }).error).not.toContain("Lantern")
+    expect((partial.state as { psiphon?: unknown }).psiphon).toBeUndefined()
+  })
+
+  test("testEgress probes every Hybrid tunnel and degrades only the failed optional one", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    let lanternStops = 0
+    let psiphonStops = 0
+    allReady({
+      stopLantern: async () => {
+        lanternStops += 1
+      },
+      stopPsiphon: async () => {
+        psiphonStops += 1
+      },
+      waitForWarpTrace: async () => ({ ok: true as const, ip: "203.0.113.5", warpOn: true }),
+      checkWarpRoute: async () => ({ ok: true as const }),
+      probeTorExit: async () => ({ ok: true as const, ip: torTunnel.exitIp }),
+      probePsiphonExit: async () => ({ ok: true as const, ip: "192.0.2.11" }),
+      probeLanternExit: async () => ({ ok: false as const, error: "Lantern exit probe failed" }),
+    })
+    expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
+    lanternStops = 0
+    psiphonStops = 0
+
+    const result = await service.testEgress()
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe("Lantern: Lantern exit probe failed")
+    expect(result.state).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: "203.0.113.5",
+      psiphon: { host: "127.0.0.1", port: 44001, ready: true },
+      warp: { ready: true },
+      tor: { ready: true },
+    })
+    expect((result.state as { psiphon?: { exitIp?: string } }).psiphon?.exitIp ?? state.getEgressSnapshot().psiphon?.exitIp).toBe(
+      "192.0.2.11",
+    )
+    expect((result.state as { lantern?: unknown }).lantern).toBeUndefined()
+    expect(lanternStops).toBe(1)
+    expect(psiphonStops).toBe(0)
+  })
+
+  test("rotation rotates unblocked optional tunnels and skips blocked ones", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    let warpRotations = 0
+    let torRotations = 0
+    let psiphonRotations = 0
+    let lanternRotations = 0
+    const psiphonAfter = { ...psiphonTunnel, exitIp: "192.0.2.11", region: "DE" }
+    const lanternAfter = { ...lanternTunnel, exitIp: "192.0.2.21", server: "de-1" }
+    allReady({
+      rotateWarp: async () => {
+        warpRotations += 1
+        throw new Error("must not rotate blocked WARP")
+      },
+      rotateMasque: async () => {
+        warpRotations += 1
+        throw new Error("must not rotate blocked WARP")
+      },
+      rotateTor: async () => {
+        torRotations += 1
+        throw new Error("must not rotate blocked Tor")
+      },
+      rotatePsiphon: async () => {
+        psiphonRotations += 1
+        return {
+          status: "rotated" as const,
+          ip_before: psiphonTunnel.exitIp,
+          ip_after: psiphonAfter.exitIp,
+          steps: ["new region"],
+          tunnel: psiphonAfter,
+        }
+      },
+      rotateLantern: async () => {
+        lanternRotations += 1
+        return {
+          status: "rotated" as const,
+          ip_before: lanternTunnel.exitIp,
+          ip_after: lanternAfter.exitIp,
+          steps: ["new server"],
+          tunnel: lanternAfter,
+        }
+      },
+    })
+    expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
+    state.markEgressRequest("warp", "opencode.ai", "selected", { status: 429 })
+    state.markEgressRequest("tor", "opencode.ai", "selected", { status: 429 })
+
+    const outcome = await service.rotateEgress(undefined, { manual: true })
+    expect(warpRotations).toBe(0)
+    expect(torRotations).toBe(0)
+    expect(psiphonRotations).toBe(1)
+    expect(lanternRotations).toBe(1)
+    expect(outcome).toMatchObject({
+      status: "rotated",
+      mode: "hybrid",
+      ip_after: psiphonAfter.exitIp,
+      servingTunnel: "psiphon",
+    })
+    expect(outcome.steps).toContain("hybrid skip=warp reason=blocked")
+    expect(outcome.steps).toContain("hybrid skip=tor reason=blocked")
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      exitIp: psiphonAfter.exitIp,
+      psiphon: { exitIp: psiphonAfter.exitIp },
+      lantern: { exitIp: lanternAfter.exitIp },
+    })
+  })
+
+  test("a failed Psiphon rotation is reported honestly while Lantern survives", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    const lanternAfter = { ...lanternTunnel, exitIp: "192.0.2.21" }
+    allReady({
+      rotateMasque: async () => ({
+        status: "rotated" as const,
+        ip_before: warpTunnel.exitIp,
+        ip_after: "203.0.113.6",
+        steps: [],
+        tunnel: { ...warpTunnel, exitIp: "203.0.113.6" },
+      }),
+      rotateTor: async () => ({
+        status: "rotated" as const,
+        ip_before: torTunnel.exitIp,
+        ip_after: "198.51.100.9",
+        steps: [],
+      }),
+      rotatePsiphon: async () => ({
+        status: "failed" as const,
+        step: "connect",
+        error: "Psiphon did not connect in 60 s.",
+        ip_before: psiphonTunnel.exitIp,
+        steps: [],
+      }),
+      rotateLantern: async () => ({
+        status: "rotated" as const,
+        ip_before: lanternTunnel.exitIp,
+        ip_after: lanternAfter.exitIp,
+        steps: [],
+        tunnel: lanternAfter,
+      }),
+    })
+    expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
+
+    const outcome = await service.rotateEgress(undefined, { manual: true })
+    expect(outcome).toMatchObject({
+      status: "failed",
+      mode: "hybrid",
+      step: "connect",
+    })
+    expect(outcome.error).toContain("Psiphon: Psiphon did not connect in 60 s.")
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "hybrid",
+      phase: "ready",
+      error: "Psiphon: Psiphon did not connect in 60 s.",
+      lantern: { exitIp: lanternAfter.exitIp },
+    })
+    expect(state.getEgressSnapshot().psiphon).toBeUndefined()
+  })
+
+  test("stopEgress stops Psiphon and Lantern along with the other tunnels", async () => {
+    process.env.LARPCODE_EGRESS = "hybrid"
+    const stopped: string[] = []
+    allReady({
+      stopWarp: async () => {
+        stopped.push("warp")
+      },
+      stopMasque: async () => {
+        stopped.push("masque")
+      },
+      stopTor: async () => {
+        stopped.push("tor")
+      },
+      stopPsiphon: async () => {
+        stopped.push("psiphon")
+      },
+      stopLantern: async () => {
+        stopped.push("lantern")
+      },
+    })
+    expect(await service.applyEgressMode("hybrid")).toMatchObject({ ok: true, state: { phase: "ready" } })
+    const result = await service.stopEgress()
+    expect(result.ok).toBe(true)
+    expect(stopped).toContain("psiphon")
+    expect(stopped).toContain("lantern")
+    expect(stopped).toContain("tor")
+  })
+})
+
 describe("egress watchdog", () => {
   const warpSnapshot = {
     mode: "warp" as const,

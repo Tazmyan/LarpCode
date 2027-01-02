@@ -52,6 +52,8 @@ type ClientDescriptor = {
   readonly exitIp?: string
   readonly warp?: { readonly httpUrl?: string; readonly socksUrl?: string }
   readonly tor?: { readonly socksUrl?: string; readonly httpUrl?: string; readonly httpPort?: number }
+  readonly psiphon?: { readonly httpUrl?: string }
+  readonly lantern?: { readonly httpUrl?: string; readonly socksUrl?: string }
 }
 
 export type Handle = {
@@ -318,8 +320,21 @@ export async function startEgressProxy(): Promise<Handle> {
           endpoint: warpEndpoint,
         }
       }
-      // When only Tor survived in Hybrid, the desktop session still routes
-      // opencode.ai through Tor and leaves other hosts direct (same as Tor).
+      // Psiphon, Lantern, and Tor are app-scoped in Hybrid: only opencode.ai
+      // hosts route through their loopback HTTP proxies; other hosts stay direct.
+      for (const value of [descriptor.psiphon?.httpUrl, descriptor.lantern?.httpUrl]) {
+        const fallbackEndpoint = parseLoopbackHttpEndpoint(value)
+        if (descriptor.ok && descriptor.ready && fallbackEndpoint) {
+          return {
+            kind: "tor",
+            phase: state.phase,
+            step: descriptor.step,
+            error: descriptor.error,
+            exitIp: descriptor.exitIp ?? state.exitIp,
+            endpoint: fallbackEndpoint,
+          }
+        }
+      }
       const torEndpoint = parseTorEndpoint(descriptor)
       if (descriptor.ok && descriptor.ready && torEndpoint) {
         return {
@@ -515,8 +530,7 @@ function parseWarpEndpoint(descriptor: ClientDescriptor): WarpEndpoint | undefin
   return { host: url.hostname, port, username, password }
 }
 
-function parseTorEndpoint(descriptor: ClientDescriptor): TorEndpoint | undefined {
-  const value = descriptor.tor?.httpUrl
+function parseLoopbackHttpEndpoint(value: string | undefined): TorEndpoint | undefined {
   if (!value || !URL.canParse(value)) return undefined
   const url = new URL(value)
   if (url.protocol !== "http:") return undefined
@@ -525,6 +539,10 @@ function parseTorEndpoint(descriptor: ClientDescriptor): TorEndpoint | undefined
   const port = Number(url.port)
   if (!Number.isInteger(port) || port <= 0 || port > 65_535) return undefined
   return { host: url.hostname, port }
+}
+
+function parseTorEndpoint(descriptor: ClientDescriptor): TorEndpoint | undefined {
+  return parseLoopbackHttpEndpoint(descriptor.tor?.httpUrl)
 }
 
 function pacScriptUrl(proxyHost: string, proxyPort: number): string {

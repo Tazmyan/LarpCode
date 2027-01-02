@@ -22,7 +22,7 @@ const handler = Effect.fn("cli.egress.setup")(function* () {
   if (!target) {
     const protocolLabel = mode === "warp" || mode === "hybrid" ? ` (${protocol})` : ""
     const label =
-      mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid (WARP + Tor)" : "WARP"
+      mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid (Auto)" : "WARP"
     write(`Installing ${label} dependencies for mode ${mode}${protocolLabel}.`)
     const ids: EgressDependencyID[] = requiredDependencies(mode, protocol)
     for (const id of ids) {

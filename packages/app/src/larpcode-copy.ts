@@ -172,7 +172,7 @@ export const LARPCODE_COPY = {
   "settings.backup.summary.loading": "Loading backup summary…",
   "settings.backup.summary.description": "{{settings}} settings keys · {{presets}} custom sets · {{localFiles}} local files",
   "settings.backup.summary.error": "Couldn't load backup summary: {{error}}",
-  "settings.backup.summary.egressNote": "WARP and Tor identities, rotation history, and logs are not included.",
+  "settings.backup.summary.egressNote": "WARP, Psiphon, Lantern, and Tor identities, rotation history, and logs are not included.",
   "settings.backup.passphrase.title": "Passphrase",
   "settings.backup.passphrase.description": "At least 8 characters. Required to export and restore; never stored.",
   "settings.backup.passphrase.placeholder": "Backup passphrase",
@@ -209,10 +209,10 @@ export const LARPCODE_COPY = {
     "All LarpCode requests use WARP. Other apps are not affected. Stops when LarpCode closes.",
   "settings.network.mode.tor": "Tor",
   "settings.network.mode.tor.description": "Only opencode.ai requests use Tor. Other LarpCode traffic is direct.",
-  "settings.network.mode.hybrid": "Hybrid (WARP + Tor)",
-  "settings.network.mode.hybrid.label": "Dual",
+  "settings.network.mode.hybrid": "Hybrid (Auto)",
+  "settings.network.mode.hybrid.label": "Auto",
   "settings.network.mode.hybrid.description":
-    "Runs WARP and Tor together. WARP carries traffic while Tor is kept as a failover for opencode.ai if WARP is blocked.",
+    "Auto-selects among available tunnels: WARP, Psiphon, Lantern, and Tor. Unavailable tunnels are skipped and blocked routes fail over to another tunnel.",
   "settings.network.mode.proxy": "Custom proxy",
   "settings.network.mode.proxy.description":
     "Routes requests through your own HTTP(S) or SOCKS5 proxy list, chained through WARP by default.",
@@ -298,7 +298,7 @@ export const LARPCODE_COPY = {
   "settings.network.exitIp": "Exit IP",
   "settings.network.exitIp.none": "Not verified",
   "settings.network.torVerified": "Tor verified",
-  "settings.network.hybridVerified": "Hybrid verified (WARP + Tor)",
+  "settings.network.hybridVerified": "Hybrid verified (Auto)",
   "settings.network.verified": "Last verified",
   "settings.network.verified.none": "Not yet",
   "settings.network.verified.description": "Set when a tunnel probe or a routed request succeeds.",
@@ -313,7 +313,7 @@ export const LARPCODE_COPY = {
   "settings.network.desktop.applied": "The desktop app session uses the WARP tunnel.",
   "settings.network.desktop.applied.tor": "The desktop app session sends opencode.ai requests through Tor.",
   "settings.network.desktop.applied.hybrid":
-    "The desktop app session uses WARP, with Tor available for opencode.ai failover.",
+    "The desktop app session uses an available Hybrid tunnel (WARP, Psiphon, Lantern, or Tor), with opencode.ai failover.",
   "settings.network.desktop.appliedShort": "Applied",
   "settings.network.desktop.waitingShort": "Waiting",
   "settings.network.desktop.waiting.applying": "Applying the tunnel proxy to the desktop session.",
@@ -335,7 +335,7 @@ export const LARPCODE_COPY = {
     "The desktop app session could not use Tor. opencode.ai requests stay blocked. {{error}}",
   "settings.network.desktop.hybrid.failed": "Hybrid proxy failed",
   "settings.network.desktop.hybrid.failedDescription":
-    "The desktop app session could not use Hybrid WARP/Tor. Requests stay fail-closed. {{error}}",
+    "The desktop app session could not use Hybrid (WARP, Psiphon, Lantern, Tor). Requests stay fail-closed. {{error}}",
   "settings.network.action.setup": "Set up",
   "settings.network.action.installDependencies": "Install dependencies",
   "settings.network.action.test": "Test connection",
@@ -349,8 +349,8 @@ export const LARPCODE_COPY = {
   "settings.network.action.switchTor": "Switch to Tor",
   "settings.network.action.switchWireguard": "Switch to WireGuard",
   "settings.network.action.switchMasque": "Switch to MASQUE",
-  "settings.network.action.hybridTest": "Test both tunnels",
-  "settings.network.action.rotateHybrid": "Rotate both",
+  "settings.network.action.hybridTest": "Test all tunnels",
+  "settings.network.action.rotateHybrid": "Rotate all",
   "settings.network.action.switchHybrid": "Switch to Hybrid",
   "settings.network.error.noServer": "Connect to a LarpCode server to change network settings.",
   "settings.network.error.load": "Couldn't load network status: {{error}}",
@@ -363,7 +363,7 @@ export const LARPCODE_COPY = {
   "settings.network.rotation.title": "Automatic rotation",
   "settings.network.rotation.autoReset": "Automatic recovery on opencode.ai limits",
   "settings.network.rotation.autoReset.description":
-    "One switch for auto-reset and auto-rotate. When opencode.ai returns a free-usage limit error, reset local usage counters, rotate the exit IP when WARP or Tor is active, and continue chats if enabled below. Turn off to disable all automatic limit handling.",
+    "One switch for auto-reset and auto-rotate. When opencode.ai returns a free-usage limit error, reset local usage counters, rotate the exit IP when a tunnel is active (WARP, Tor, or Hybrid), and continue chats if enabled below. Turn off to disable all automatic limit handling.",
   "settings.network.rotation.autoContinue": "Continue chats after automatic recovery",
   "settings.network.rotation.autoContinue.description":
     "When automatic recovery resets counters or rotates the exit IP, send a synthetic \"continue\" prompt to the affected chats. Turn off to reset counters and rotate without resuming chats.",
@@ -374,7 +374,7 @@ export const LARPCODE_COPY = {
   "settings.network.rotation.maxPerHour.description":
     "Most automatic rotations allowed in a rolling hour, shared across LarpCode.",
   "settings.network.rotation.direct":
-    "Automatic rotation applies when WARP or Tor is selected. Direct mode has no tunnel to rotate.",
+    "Automatic rotation applies when WARP, Tor, or Hybrid is selected. Direct mode has no tunnel to rotate.",
   "settings.network.rotation.identity": "Rotate request identity",
   "settings.network.rotation.identity.description":
     "Rewrite session and cache identifiers per exit IP so a new address looks like a fresh client. On by default; disable if the gateway rejects rotated identifiers.",

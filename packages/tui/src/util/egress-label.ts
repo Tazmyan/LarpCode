@@ -118,7 +118,7 @@ export function describeEgressState(state: LarpcodeEgressState | undefined, fall
     state.mode === "warp"
       ? "Cloudflare WARP"
       : state.mode === "hybrid"
-        ? "Hybrid (WARP + Tor)"
+        ? "Hybrid (Auto)"
         : state.mode === "proxy"
           ? "Custom proxy"
           : "Tor"
