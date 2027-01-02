@@ -199,13 +199,6 @@ export const clientSettings: Entry<SettingsRootTab>[] = [
   },
   {
     tab: "network",
-    label: "settings.network.usage.title",
-    target: "settings-network-usage-refresh",
-    description: "settings.network.usage.description",
-    keywords: "usage dashboard tokens requests limits per exit history",
-  },
-  {
-    tab: "network",
     label: "settings.network.check.title",
     target: "settings-network-check-url",
     description: "settings.network.check.description",

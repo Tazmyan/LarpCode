@@ -15,7 +15,7 @@ Bun.plugin({
   setup(build) {
     build.onLoad(
       {
-        filter: /[\\/](?:settings[\\/]general[\\/]larpcode-egress|settings[\\/]list|settings[\\/]row|ui[\\/]src[\\/]actions[\\/]button[\\/]button)\.tsx$/,
+        filter: /[\\/](?:settings[\\/]general[\\/]larpcode-egress|usage[\\/]dashboard|settings[\\/]list|settings[\\/]row|ui[\\/]src[\\/]actions[\\/]button[\\/]button)\.tsx$/,
       },
       async (args) => ({
         contents: transformSync(await Bun.file(args.path).text(), {
@@ -88,6 +88,7 @@ mock.module("@opencode/session-ui/copy", () => ({
 }))
 
 const { SettingsNetwork } = await import("@/settings/general/larpcode-egress")
+const { UsageScreen } = await import("@/usage/dashboard")
 
 const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
 
@@ -204,8 +205,36 @@ describe("Network settings screen", () => {
     }
   })
 
-  test("renders the usage dashboard labels and totals outside tunnel-selected sections", async () => {
+  test("no longer embeds the usage dashboard", async () => {
     const view = mount()
+    try {
+      await settle()
+      await settle()
+      const text = view.host.textContent ?? ""
+      expect(text).not.toContain("Usage dashboard")
+      expect(text).not.toContain("Export JSON")
+    } finally {
+      view.dispose()
+    }
+  })
+})
+
+describe("Usage dashboard screen", () => {
+  function mountUsage() {
+    const host = document.createElement("div")
+    document.body.append(host)
+    const dispose = render(() => createComponent(UsageScreen, {}) as never, host)
+    return {
+      host,
+      dispose: () => {
+        dispose()
+        host.remove()
+      },
+    }
+  }
+
+  test("renders dashboard labels and totals in its own screen", async () => {
+    const view = mountUsage()
     try {
       await settle()
       await settle()
@@ -214,7 +243,8 @@ describe("Network settings screen", () => {
       expect(text).toContain("Requests")
       expect(text).toContain("Tokens")
       expect(text).toContain("42")
-      expect(text).not.toContain("Usage per exit IP")
+      expect(view.host.querySelector('[data-action="usage-dashboard-refresh"]')).not.toBeNull()
+      expect(view.host.querySelector('[data-action="usage-dashboard-export"]')).not.toBeNull()
     } finally {
       view.dispose()
     }

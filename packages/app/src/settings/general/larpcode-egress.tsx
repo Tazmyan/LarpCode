@@ -116,57 +116,6 @@ type RotationSettings = {
   chainProxiesViaWarp: boolean
 }
 
-type UsageTotals = {
-  requests: number
-  tokens: number
-  input: number
-  output: number
-  reasoning: number
-  cacheRead: number
-  cacheWrite: number
-}
-
-type UsageModel = UsageTotals & { model: string; provider: string }
-type UsageDay = UsageTotals & { date: string; ts: number; models: UsageModel[] }
-
-type UsagePayload =
-  | {
-      ok: true
-      from: number
-      to: number
-      days: number
-      generatedAt: number
-      totals: UsageTotals
-      daily: UsageDay[]
-      models: UsageModel[]
-    }
-  | { ok: false; error: string; generatedAt: number }
-
-type PerExitStats = {
-  ip: string
-  requests: number
-  tokens: number
-  ok: number
-  total: number
-  successRate: number
-  limits: number
-  lastAt: number
-}
-
-type DashboardPayload = {
-  ok: true
-  allTime: { total: number }
-  ip: string
-  ipTokens: { total: number }
-  ipCount: number
-  openLimitEvents: number
-  latestRecoveryMs: number | null
-  avgRecoveryMs: number | null
-  perExit: PerExitStats[]
-  generatedAt: number
-  usage: UsagePayload
-}
-
 type TransportStatus = {
   found: boolean
   path?: string
@@ -254,22 +203,6 @@ function requiredDependencyIds(mode: NetworkMode, protocol: WarpProtocol): reado
   return []
 }
 
-function formatRecovery(ms: number | null): string {
-  if (ms === null) return "—"
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`
-}
-
-function dashboardModels(dashboard: DashboardPayload): UsageModel[] | undefined {
-  if (!dashboard.usage.ok || dashboard.usage.models.length === 0) return undefined
-  return dashboard.usage.models
-}
-
-function dashboardDays(dashboard: DashboardPayload): UsageDay[] | undefined {
-  if (!dashboard.usage.ok) return undefined
-  const active = dashboard.usage.daily.filter((day) => day.tokens > 0)
-  return active.length > 0 ? active.slice(-7).reverse() : undefined
-}
-
 // First-class Network settings. The server owns the tunnel; this page chooses
 // the mode, runs setup/test/rotate/stop, shows the readiness checklist,
 // previews and probes destinations, and reports rotation history, burned
@@ -313,10 +246,6 @@ export function SettingsNetwork() {
     proxyBusy: boolean
     proxyError?: string
     proxySaved: boolean
-    dashboard?: DashboardPayload
-    dashboardBusy: boolean
-    dashboardError?: string
-    dashboardExported: boolean
     torTransports: Record<string, TransportStatus>
     diagLog: string[]
     diagLogOpen: boolean
@@ -350,8 +279,6 @@ export function SettingsNetwork() {
     rotateUrlDirty: false,
     proxyBusy: false,
     proxySaved: false,
-    dashboardBusy: false,
-    dashboardExported: false,
     torTransports: {},
     diagLog: [],
     diagLogOpen: false,
@@ -455,11 +382,10 @@ export function SettingsNetwork() {
   }
 
   const loadExtras = async (http: ServerConnection.HttpBase, signal?: AbortSignal) => {
-    const [readiness, history, log, dashboard] = await Promise.all([
+    const [readiness, history, log] = await Promise.all([
       readJson(http, "/_larpcode/egress/readiness", signal),
       readJson(http, "/_larpcode/egress/history", signal),
       readJson(http, "/_larpcode/egress/log", signal),
-      readJson(http, "/_larpcode/egress/dashboard", signal),
     ])
     if (signal?.aborted) return
     if (readiness?.ok === true && Array.isArray(readiness.items)) {
@@ -484,12 +410,6 @@ export function SettingsNetwork() {
     }
     if (log?.ok === true && Array.isArray(log.entries)) {
       setPage("logs", log.entries as RequestLogEntry[])
-    }
-    if (dashboard?.ok === true) {
-      setPage("dashboard", dashboard as unknown as DashboardPayload)
-      setPage("dashboardError", undefined)
-    } else if (dashboard && typeof dashboard.error === "string") {
-      setPage("dashboardError", t("settings.network.usage.loadError", { error: dashboard.error }))
     }
   }
 
@@ -677,36 +597,6 @@ export function SettingsNetwork() {
       setPage("proxyError", t("settings.network.proxyRoute.saveError", { error: messageOf(error) }))
     } finally {
       setPage("proxyBusy", false)
-    }
-  }
-
-  const refreshDashboard = async () => {
-    const current = target()
-    if (!current || page.dashboardBusy) return
-    setPage({ dashboardBusy: true, dashboardError: undefined })
-    try {
-      const body = await readJson(current.http, "/_larpcode/egress/dashboard")
-      if (body?.ok === true) setPage("dashboard", body as unknown as DashboardPayload)
-      else setPage("dashboardError", t("settings.network.usage.loadError", { error: "request failed" }))
-    } finally {
-      setPage("dashboardBusy", false)
-    }
-  }
-
-  const exportDashboard = async () => {
-    const current = target()
-    if (!current) return
-    setPage({ dashboardExported: false, dashboardError: undefined })
-    try {
-      const response = await fetch(new URL("/_larpcode/egress/export", current.http.url), {
-        headers: headers(current.http),
-      })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const text = await response.text()
-      await writeClipboard(text)
-      setPage("dashboardExported", true)
-    } catch (error) {
-      setPage("dashboardError", t("settings.network.usage.exportError", { error: messageOf(error) }))
     }
   }
 
@@ -2244,158 +2134,6 @@ export function SettingsNetwork() {
             )
           }}
         </Show>
-
-        <section class="settings-section" aria-label={t("settings.network.usage.title")}>
-          <h3 class="settings-section-title">{t("settings.network.usage.title")}</h3>
-          <p class="network-note">{t("settings.network.usage.description")}</p>
-          <div class="network-actions">
-            <Button
-              variant="outline"
-              size="small"
-              disabled={page.dashboardBusy}
-              data-action="settings-network-usage-refresh"
-              onClick={() => void refreshDashboard()}
-            >
-              {t("settings.network.usage.refresh")}
-            </Button>
-            <Button
-              variant="outline"
-              size="small"
-              data-action="settings-network-usage-export"
-              onClick={() => void exportDashboard()}
-            >
-              {t("settings.network.usage.export")}
-            </Button>
-            <Show when={page.dashboardExported}>
-              <span class="network-status" data-tone="accent" data-action="settings-network-usage-exported">
-                {t("settings.network.usage.exported")}
-              </span>
-            </Show>
-          </div>
-          <Show when={page.dashboardError}>
-            {(message) => (
-              <div class="network-failure" role="alert" data-action="settings-network-usage-error">
-                <p>{message()}</p>
-              </div>
-            )}
-          </Show>
-          <Show when={page.dashboard}>
-            {(dashboard) => (
-              <>
-                <SettingsList>
-                  <SettingsRow title={t("settings.network.usage.requests")}>
-                    <span class="network-mono">
-                      {dashboard().usage.ok ? dashboard().usage.totals.requests : "—"}
-                    </span>
-                  </SettingsRow>
-                  <SettingsRow title={t("settings.network.usage.tokens")}>
-                    <span class="network-mono">
-                      {dashboard().usage.ok ? dashboard().usage.totals.tokens : "—"}
-                    </span>
-                  </SettingsRow>
-                  <SettingsRow title={t("settings.network.usage.input")}>
-                    <span class="network-mono">
-                      {dashboard().usage.ok ? dashboard().usage.totals.input : "—"}
-                    </span>
-                  </SettingsRow>
-                  <SettingsRow title={t("settings.network.usage.output")}>
-                    <span class="network-mono">
-                      {dashboard().usage.ok ? dashboard().usage.totals.output : "—"}
-                    </span>
-                  </SettingsRow>
-                  <SettingsRow title={t("settings.network.usage.reasoning")}>
-                    <span class="network-mono">
-                      {dashboard().usage.ok ? dashboard().usage.totals.reasoning : "—"}
-                    </span>
-                  </SettingsRow>
-                  <SettingsRow title={t("settings.network.usage.cacheRead")}>
-                    <span class="network-mono">
-                      {dashboard().usage.ok ? dashboard().usage.totals.cacheRead : "—"}
-                    </span>
-                  </SettingsRow>
-                  <SettingsRow title={t("settings.network.usage.cacheWrite")}>
-                    <span class="network-mono">
-                      {dashboard().usage.ok ? dashboard().usage.totals.cacheWrite : "—"}
-                    </span>
-                  </SettingsRow>
-                  <SettingsRow title={t("settings.network.usage.exits")}>
-                    <span class="network-mono">
-                      {dashboard().ipCount} · {dashboard().allTime.total} tokens
-                    </span>
-                  </SettingsRow>
-                  <SettingsRow title={t("settings.network.usage.limits")}>
-                    <span class="network-mono">
-                      {t("settings.network.usage.limitSummary", {
-                        open: String(dashboard().openLimitEvents),
-                        latest: formatRecovery(dashboard().latestRecoveryMs),
-                        avg: formatRecovery(dashboard().avgRecoveryMs),
-                      })}
-                    </span>
-                  </SettingsRow>
-                </SettingsList>
-                <Show
-                  when={dashboardModels(dashboard())}
-                  fallback={
-                    <p class="network-note" data-action="settings-network-usage-empty">
-                      {dashboard().usage.ok
-                        ? t("settings.network.usage.noData")
-                        : dashboard().usage.error}
-                    </p>
-                  }
-                >
-                  {(models) => (
-                    <div class="network-list" data-action="settings-network-usage-models">
-                      <For each={models().slice(0, 12)}>
-                        {(model) => (
-                          <div class="network-list-row">
-                            <span class="network-mono">
-                              {model.provider ? `${model.provider}/` : ""}
-                              {model.model}
-                            </span>
-                            <span class="network-mono network-list-meta">
-                              {model.tokens} tokens · {model.requests} req
-                            </span>
-                          </div>
-                        )}
-                      </For>
-                    </div>
-                  )}
-                </Show>
-                <Show when={dashboardDays(dashboard())}>
-                  {(days) => (
-                    <div class="network-list" data-action="settings-network-usage-days">
-                      <For each={days()}>
-                        {(day) => (
-                          <div class="network-list-row">
-                            <span class="network-mono">{day.date}</span>
-                            <span class="network-mono network-list-meta">
-                              {day.tokens} tokens · {day.requests} req
-                            </span>
-                          </div>
-                        )}
-                      </For>
-                    </div>
-                  )}
-                </Show>
-                <Show when={dashboard().perExit.length > 0}>
-                  <div class="network-list" data-action="settings-network-usage-exits">
-                    <For each={dashboard().perExit.slice(0, 10)}>
-                      {(exit) => (
-                        <div class="network-list-row">
-                          <span class="network-mono">{exit.ip}</span>
-                          <span class="network-mono network-list-meta">
-                            {exit.tokens} tokens · {Math.round(exit.successRate * 100)}% ok ·{" "}
-                            {exit.limits} limits
-                          </span>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </>
-            )}
-          </Show>
-        </section>
 
         <Show when={desktopProxy()} keyed>
           {(value) => (

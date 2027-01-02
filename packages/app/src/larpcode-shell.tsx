@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import { createMediaQuery } from "@solid-primitives/media"
+import { useNavigate } from "@solidjs/router"
 import { Popover } from "@kobalte/core/popover"
 import { Icon } from "@opencode/ui/icon"
 import { IconButton } from "@opencode/ui/icon-button"
@@ -243,11 +244,12 @@ export function LarpcodeTitlebarBrand() {
   )
 }
 
-export type LarpcodeSidebarItem = "new" | "sessions" | "providers" | "settings"
+export type LarpcodeSidebarItem = "new" | "sessions" | "usage" | "providers" | "settings"
 
 export function LarpcodeSidebarNav(props: { collapsed?: boolean; items?: readonly LarpcodeSidebarItem[] }) {
   const language = useLanguage()
   const command = useCommand()
+  const navigate = useNavigate()
   const layout = useLayout()
   const settings = useSettingsDialog()
   const providers = useSettingsDialog("providers")
@@ -257,6 +259,7 @@ export function LarpcodeSidebarNav(props: { collapsed?: boolean; items?: readonl
     const route = layout.route()
     if (kind === "settings") return route.type === "settings" && surface.view().tab !== "providers"
     if (kind === "providers") return route.type === "settings" && surface.view().tab === "providers"
+    if (kind === "usage") return route.type === "usage"
     if (kind === "new") return route.type === "draft"
     return route.type === "home"
   }
@@ -304,6 +307,16 @@ export function LarpcodeSidebarNav(props: { collapsed?: boolean; items?: readonl
         },
         "vertical-tabs-home",
       ),
+    usage: () =>
+      item(
+        "usage",
+        language.t("usage.title"),
+        "window-analytics",
+        () => {
+          if (layout.route().type !== "usage") navigate("/usage")
+        },
+        "sidebar-usage",
+      ),
     providers: () =>
       item("providers", language.t("shell.sidebar.providers"), "providers", providers, "sidebar-providers"),
     settings: () =>
@@ -312,7 +325,9 @@ export function LarpcodeSidebarNav(props: { collapsed?: boolean; items?: readonl
 
   return (
     <nav class="larpcode-sidebar-nav" aria-label={language.t("shell.sidebar.label")}>
-      <For each={props.items ?? (["new", "sessions", "providers", "settings"] as const)}>{(kind) => entries[kind]()}</For>
+      <For each={props.items ?? (["new", "sessions", "usage", "providers", "settings"] as const)}>
+        {(kind) => entries[kind]()}
+      </For>
     </nav>
   )
 }

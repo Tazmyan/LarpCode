@@ -341,6 +341,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sideba
                 }
 
                 case "automations":
+                case "usage":
                 case "settings":
                 case "connect":
                 case "components":
@@ -408,6 +409,9 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sideba
 
             const toggleAutomations = () =>
               tabs.toggleAutomations({ automations: layout.route().type === "automations", current: currentTab() })
+
+            const toggleUsage = () =>
+              tabs.toggleUsage({ usage: layout.route().type === "usage", current: currentTab() })
 
             const homeButton = (vertical = false) => (
               <Show
@@ -480,6 +484,36 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sideba
                   label={language.t("command.session.search")}
                   keybind={command.keybindParts("sessions.search")}
                   onClick={() => command.trigger("sessions.search")}
+                />
+              </Show>
+            )
+
+            const usageButton = (vertical = false) => (
+              <Show
+                when={vertical}
+                fallback={
+                  <Tooltip placement="bottom" value={language.t("usage.title")} class="shrink-0">
+                    <IconButton
+                      type="button"
+                      variant="ghost-muted"
+                      size="large"
+                      class="!w-9 shrink-0"
+                      icon={<Icon name="window-analytics" />}
+                      state={layout.route().type === "usage" ? "pressed" : undefined}
+                      onClick={toggleUsage}
+                      aria-label={language.t("usage.title")}
+                      aria-pressed={layout.route().type === "usage"}
+                    />
+                  </Tooltip>
+                }
+              >
+                <SidebarAction
+                  action="vertical-tabs-usage"
+                  icon="window-analytics"
+                  label={language.t("usage.title")}
+                  keybind={command.keybindParts("usage.open")}
+                  pressed={layout.route().type === "usage"}
+                  onClick={toggleUsage}
                 />
               </Show>
             )
@@ -558,6 +592,12 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sideba
                 title: language.t("automations.title"),
                 category: language.t("command.category.view"),
                 onSelect: toggleAutomations,
+              },
+              {
+                id: "usage.open",
+                title: language.t("usage.title"),
+                category: language.t("command.category.view"),
+                onSelect: toggleUsage,
               },
               {
                 id: "sessions.search",
@@ -862,6 +902,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sideba
                           {/* Pulls the first tab's avatar 10px from Search, past the row gap plus the tab's own inset. */}
                           <div class="-me-0.5 flex shrink-0 items-center gap-0.5">
                             {homeButton()}
+                            {usageButton()}
                             <Show when={!settings.appearance.navigationPrototype()}>{searchButton()}</Show>
                             {automationsButton()}
                           </div>
@@ -1138,6 +1179,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sideba
                                           fallback={
                                             <>
                                               {searchButton(true)}
+                                              {usageButton(true)}
                                               {automationsButton(true)}
                                               <Show when={projectNavigation()} fallback={newSessionButton()}>
                                                 {settingsButton()}
@@ -1146,6 +1188,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sideba
                                           }
                                         >
                                           {homeButton(true)}
+                                          {usageButton(true)}
                                           {automationsButton(true)}
                                           {settingsButton()}
                                         </Show>
@@ -1178,6 +1221,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sideba
                                               actions={
                                                 <>
                                                   {homeButton(true)}
+                                                  {usageButton(true)}
                                                   {automationsButton(true)}
                                                   {settingsButton()}
                                                 </>

@@ -96,17 +96,14 @@ describe("settings search index", () => {
     expect(items.some((item) => item.view.target === "settings-project-startup")).toBe(false)
   })
 
-  test("indexes Network, Auto JB, Backup, and the usage dashboard settings", () => {
+  test("indexes Network, Auto JB, and Backup settings", () => {
     const items = index()
     expect(rankSettings("network", items)[0]?.view).toMatchObject({ tab: "network" })
     expect(rankSettings("proxy list", items)[0]?.view).toMatchObject({
       tab: "network",
       target: "settings-network-proxy-list-input",
     })
-    expect(rankSettings("usage dashboard", items)[0]?.view).toMatchObject({
-      tab: "network",
-      target: "settings-network-usage-refresh",
-    })
+    expect(items.some((item) => item.view.target === "settings-network-usage-refresh")).toBe(false)
     expect(rankSettings("auto jb", items)[0]?.view).toMatchObject({
       tab: "general",
       target: "settings-auto-jb-toggle",
